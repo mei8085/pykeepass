@@ -7,6 +7,7 @@ from lxml.objectify import ObjectifiedElement
 
 from . import attachment
 from .baseelement import BaseElement
+from .exceptions import HistoryEntryError
 
 logger = logging.getLogger(__name__)
 reserved_keys = [
@@ -118,9 +119,18 @@ class Entry(BaseElement):
             self._element.remove(field)
 
         if protected_str is None:
-            self._element.append(E.String(E.Key(key), E.Value(value)))
+            string_element = E.String(E.Key(key), E.Value(value))
         else:
-            self._element.append(E.String(E.Key(key), E.Value(value, Protected=protected_str)))
+            string_element = E.String(E.Key(key), E.Value(value, Protected=protected_str))
+
+        # String fields must precede the History element in the KDBX schema.
+        # Insert before History (if present) so the database stays valid and
+        # current credentials remain readable after a save/reopen cycle.
+        history = self._element.find('History')
+        if history is not None:
+            history.addprevious(string_element)
+        else:
+            self._element.append(string_element)
 
     def _get_string_field_keys(self, exclude_reserved=False):
         results = [x.find('Key').text for x in self._element.findall('String')]
@@ -415,6 +425,10 @@ class Entry(BaseElement):
         """
         Save the entry in its history.  History is not created unless this function is
         explicitly called.
+
+        If the database has a history retention limit configured
+        (see `PyKeePass.history_max_items`), the oldest snapshots are pruned
+        so that no more than the configured number of snapshots is kept.
         """
         archive = deepcopy(self._element)
         hist = archive.find('History')
@@ -425,6 +439,32 @@ class Entry(BaseElement):
             history = Element('History')
             history.append(archive)
             self._element.append(history)
+
+        # enforce the configured retention limit, if any
+        max_items = self._kp.history_max_items if self._kp is not None else None
+        if max_items is not None:
+            self.prune_history(max_items)
+
+    def prune_history(self, max_items):
+        """
+        Delete the oldest history snapshots so that at most `max_items`
+        snapshots remain.  Snapshots are stored oldest-first, so the newest
+        ones are kept.
+
+        Args:
+            max_items (`int`): maximum number of history snapshots to keep.
+                A negative value means unlimited (no pruning is performed).
+        """
+        if max_items is None or max_items < 0:
+            return
+        history = self._element.find('History')
+        if history is None:
+            return
+        snapshots = history.findall('Entry')
+        for snapshot in snapshots[:max(0, len(snapshots) - max_items)]:
+            history.remove(snapshot)
+        if len(history.findall('Entry')) == 0:
+            self._element.remove(history)
 
     def delete_history(self, history_entry=None, all=False):
         """
@@ -447,6 +487,52 @@ class Entry(BaseElement):
 
 
 class HistoryEntry(Entry):
+    """A read-only snapshot of an `Entry`, kept for auditing purposes.
+
+    All attribute getters work as on a regular `Entry`, so auditors can
+    inspect old credentials.  Every mutation entry point is disabled so that
+    editing the current entry — or anything else — can never rewrite a
+    historical snapshot.  Snapshots can only be removed through the live
+    entry's `delete_history`/`prune_history` cleanup methods.
+    """
+
+    def _readonly(self, *_args, **_kwargs):
+        raise HistoryEntryError(
+            'History entries are read-only snapshots and cannot be modified'
+        )
+
+    # low-level mutation helpers used by most property setters
+    _set_string_field = _readonly
+    _set_subelement_text = _readonly
+    _set_times_property = _readonly
+
+    # methods inherited from Entry/BaseElement that mutate the element directly
+    save_history = _readonly
+    prune_history = _readonly
+    delete_history = _readonly
+    add_attachment = _readonly
+    delete_attachment = _readonly
+    delete_custom_property = _readonly
+    reindex = _readonly
+    touch = _readonly
+    delete = _readonly
+
+    # property setters which bypass the helpers above
+    @BaseElement.expires.setter
+    def expires(self, value):
+        self._readonly()
+
+    @Entry.autotype_enabled.setter
+    def autotype_enabled(self, value):
+        self._readonly()
+
+    @Entry.autotype_sequence.setter
+    def autotype_sequence(self, value):
+        self._readonly()
+
+    @Entry.autotype_window.setter
+    def autotype_window(self, value):
+        self._readonly()
 
     def __str__(self):
         pathstr = super().__str__()

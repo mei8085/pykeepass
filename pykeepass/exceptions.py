@@ -16,6 +16,9 @@ class BinaryError(Exception):
 
 # ----- Entry exceptions -----
 
+class HistoryEntryError(Exception):
+    pass
+
 # ----- Group exceptions -----
 
 # ----- RecycleBin exceptions -----

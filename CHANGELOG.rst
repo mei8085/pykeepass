@@ -1,3 +1,10 @@
+unreleased
+----------
+- added configurable credential history retention: `PyKeePass.history_max_items` (backed by `Meta/HistoryMaxItems`), enforced automatically by `Entry.save_history`
+- added `Entry.prune_history` for explicit cleanup of old history snapshots
+- `HistoryEntry` snapshots are now read-only so edits cannot rewrite audit history; raises `HistoryEntryError`
+- fixed `_set_string_field` inserting String elements after History, keeping current credentials readable after save/reopen
+
 4.2.0 - 2026-08-09
 ------------------
 - fixed #219 - seeds not regenerated on save

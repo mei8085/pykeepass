@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pykeepass import PyKeePass, icons
 from pykeepass.entry import Entry
-from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError
+from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError, HistoryEntryError
 from pykeepass.group import Group
 
 """
@@ -832,6 +832,138 @@ class EntryHistoryTests3(KDBX3Tests):
         e1.delete_history(all=True)
         self.assertTrue(len(e1.history) == 0)
 
+class EntryHistoryRetentionTests3(KDBX3Tests):
+
+    # ---------- Configurable history retention -----------
+
+    def test_history_max_items(self):
+        # setting is read from Meta/HistoryMaxItems (test databases ship with 10)
+        self.assertEqual(self.kp.history_max_items, 10)
+
+        self.kp_tmp.history_max_items = 2
+        self.assertEqual(self.kp_tmp.history_max_items, 2)
+
+        # setting persists across save/reopen
+        self.kp_tmp.save()
+        kp = PyKeePass(self.kp_tmp.filename, password=self.password, keyfile=self.keyfile_tmp)
+        self.assertEqual(kp.history_max_items, 2)
+
+    def test_save_history_prunes_to_retention_limit(self):
+        self.kp_tmp.history_max_items = 2
+        entry = self.kp_tmp.add_entry(self.kp_tmp.root_group, 'retention_entry', 'user', 'pass')
+
+        # rotate the password 4 times, snapshotting the old state each time
+        for i in range(4):
+            entry.save_history()
+            entry.password = 'pass{}'.format(i)
+
+        # only the 2 newest snapshots are kept, oldest are pruned
+        self.assertEqual(len(entry.history), 2)
+        self.assertEqual(
+            [h.password for h in entry.history],
+            ['pass1', 'pass2']
+        )
+        # current credentials are untouched by pruning
+        self.assertEqual(entry.password, 'pass3')
+
+    def test_prune_history_explicit(self):
+        entry = self.kp_tmp.add_entry(self.kp_tmp.root_group, 'prune_entry', 'user', 'pass')
+        for i in range(3):
+            entry.save_history()
+            entry.password = 'pass{}'.format(i)
+        self.assertEqual(len(entry.history), 3)
+
+        entry.prune_history(1)
+        self.assertEqual(len(entry.history), 1)
+        self.assertEqual(entry.history[0].password, 'pass1')
+
+        # pruning to zero removes the snapshots and the History container
+        entry.prune_history(0)
+        self.assertEqual(len(entry.history), 0)
+        self.assertIsNone(entry._element.find('History'))
+
+        # negative limit means unlimited: no pruning
+        for i in range(3):
+            entry.save_history()
+        entry.prune_history(-1)
+        self.assertEqual(len(entry.history), 3)
+
+    def test_unlimited_retention_disables_pruning(self):
+        self.kp_tmp.history_max_items = -1
+        entry = self.kp_tmp.add_entry(self.kp_tmp.root_group, 'unlimited_entry', 'user', 'pass')
+        for i in range(5):
+            entry.password = 'pass{}'.format(i)
+            entry.save_history()
+        self.assertEqual(len(entry.history), 5)
+
+    def test_history_snapshot_is_immutable(self):
+        entry = self.kp_tmp.add_entry(self.kp_tmp.root_group, 'immutable_entry', 'user', 'pass')
+        original_password = entry.password
+        entry.save_history()
+        snapshot = entry.history[0]
+
+        # auditors can read old credentials from the snapshot
+        self.assertEqual(snapshot.password, original_password)
+
+        # but a snapshot cannot be modified through any entry point
+        with self.assertRaises(HistoryEntryError):
+            snapshot.password = 'changed'
+        with self.assertRaises(HistoryEntryError):
+            snapshot.title = 'changed'
+        with self.assertRaises(HistoryEntryError):
+            snapshot.set_custom_property('foo', 'bar')
+        with self.assertRaises(HistoryEntryError):
+            snapshot.save_history()
+        with self.assertRaises(HistoryEntryError):
+            snapshot.touch()
+        with self.assertRaises(HistoryEntryError):
+            snapshot.delete()
+
+        # editing the current entry does not rewrite the snapshot either
+        entry.password = 'newpass'
+        entry.title = 'newtitle'
+        self.assertEqual(snapshot.password, original_password)
+        self.assertEqual(entry.password, 'newpass')
+
+    def test_current_credentials_survive_save_and_reopen(self):
+        self.kp_tmp.history_max_items = 3
+        entry = self.kp_tmp.add_entry(self.kp_tmp.root_group, 'reopen_entry', 'user', 'pass')
+        old_password = entry.password
+
+        entry.save_history()
+        entry.password = 'rotated1'
+        entry.save_history()
+        entry.password = 'rotated2'
+        self.kp_tmp.save()
+
+        # reopen the database: current credentials must be readable and
+        # history snapshots must be preserved
+        kp = PyKeePass(self.kp_tmp.filename, password=self.password, keyfile=self.keyfile_tmp)
+        entry = kp.find_entries(title='reopen_entry', first=True)
+        self.assertFalse(entry.is_a_history_entry)
+        self.assertEqual(entry.password, 'rotated2')
+        self.assertEqual(len(entry.history), 2)
+        self.assertEqual(
+            [h.password for h in entry.history],
+            [old_password, 'rotated1']
+        )
+
+        # String fields must precede the History element in the saved XML
+        tags = [child.tag for child in entry._element]
+        self.assertLess(tags.index('String'), tags.index('History'))
+
+        # further edits after reopen still work and keep history intact
+        entry.save_history()
+        entry.password = 'rotated3'
+        kp.save()
+        kp2 = PyKeePass(self.kp_tmp.filename, password=self.password, keyfile=self.keyfile_tmp)
+        entry2 = kp2.find_entries(title='reopen_entry', first=True)
+        self.assertEqual(entry2.password, 'rotated3')
+        self.assertEqual(
+            [h.password for h in entry2.history],
+            [old_password, 'rotated1', 'rotated2']
+        )
+
 class GroupTests3(KDBX3Tests):
 
     def test_fields(self):
@@ -1104,6 +1236,9 @@ class RecycleBinTests4(KDBX4Tests, RecycleBinTests3):
     pass
 
 class EntryTests4(KDBX4Tests, EntryTests3):
+    pass
+
+class EntryHistoryRetentionTests4(KDBX4Tests, EntryHistoryRetentionTests3):
     pass
 
 class GroupTests3(KDBX4Tests, GroupTests3):

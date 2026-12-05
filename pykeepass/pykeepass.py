@@ -314,6 +314,30 @@ class PyKeePass:
         item = self._xpath('/KeePassFile/Meta/DefaultUserName', first=True)
         item.text = str(name)
 
+    @property
+    def history_max_items(self):
+        """`int` or `None`: maximum number of history snapshots retained per
+        entry.  Stored in ``Meta/HistoryMaxItems``.
+
+        A value of -1 (or `None` when the database does not define the
+        setting) means unlimited retention.  `Entry.save_history` prunes the
+        oldest snapshots beyond this limit; use `Entry.prune_history` to
+        clean up old snapshots explicitly.
+        """
+        elem = self._xpath('/KeePassFile/Meta/HistoryMaxItems', first=True)
+        if elem is None or elem.text is None:
+            return None
+        return int(elem.text)
+
+    @history_max_items.setter
+    def history_max_items(self, max_items):
+        elem = self._xpath('/KeePassFile/Meta/HistoryMaxItems', first=True)
+        if elem is None:
+            meta = self._xpath('/KeePassFile/Meta', first=True)
+            elem = E.HistoryMaxItems()
+            meta.append(elem)
+        elem.text = str(max_items)
+
     def xml(self):
         """Get XML part of database as string
 
