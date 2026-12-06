@@ -1,16 +1,23 @@
+import base64
+import binascii
+import hashlib
 import logging
 import os
 import shutil
 import unittest
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+
+from Cryptodome.Cipher import ChaCha20, Salsa20
 
 from pykeepass import PyKeePass, icons
 from pykeepass.entry import Entry
 from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError
 from pykeepass.group import Group
+from pykeepass.kdbx_parsing.common import UnprotectedStream
 
 """
 Missing Tests:
@@ -1117,6 +1124,521 @@ class PyKeePassTests4(KDBX4Tests, PyKeePassTests3):
 
 class BugRegressionTests4(KDBX4Tests, BugRegressionTests3):
     pass
+
+
+# ---------- Protected custom field persistence ----------
+
+# Each database in the test corpus stores its Protected=True values under the
+# database's own inner protection stream.  The table below pins down which
+# stream that is, so a test that decrypts a saved file independently can prove
+# the field plaintext really came back out of the inner XML encryption rather
+# than out of a flag or out of the outer (whole-database) encryption layer.
+PROTECTED_STREAM_FORMATS = [
+    # (database, keyfile, version, outer cipher, inner/protected stream)
+    ('test3.kdbx', 'test3.key', (3, 1), 'aes256', 'salsa20'),
+    ('test4.kdbx', 'test4.key', (4, 0), 'chacha20', 'chacha20'),
+    ('test4_aes.kdbx', 'test4.key', (4, 0), 'aes256', 'chacha20'),
+    ('test4_twofish.kdbx', 'test4.key', (4, 0), 'twofish', 'chacha20'),
+    ('test4_aes_uncompressed.kdbx', None, (4, 0), 'aes256', 'chacha20'),
+    ('test4_chacha20_uncompressed.kdbx', None, (4, 0), 'chacha20', 'chacha20'),
+    ('test4_twofish_uncompressed.kdbx', None, (4, 0), 'twofish', 'chacha20'),
+    ('test4_argon2id.kdbx', None, (4, 0), 'aes256', 'chacha20'),
+    ('test4_aeskdf.kdbx', 'test4.key', (4, 0), 'aes256', 'chacha20'),
+]
+
+
+@contextmanager
+def _unprotected_only_reader():
+    """Load databases with the inner protection stream *skipped*.
+
+    `UnprotectedStream._decode` normally rewrites every Value[@Protected='True']
+    from its stored base64 ciphertext to plaintext right after the XML payload
+    is parsed.  Disabling it for the duration of a load yields the XML exactly
+    as it sits on disk (after the outer payload decryption only), which is what
+    lets a test tell inner field encryption and outer database encryption
+    apart.  The patch is scoped to the context so no other test is affected.
+    """
+    original = UnprotectedStream._decode
+
+    def passthrough(self, tree, con, path):
+        return tree
+
+    UnprotectedStream._decode = passthrough
+    try:
+        yield
+    finally:
+        UnprotectedStream._decode = original
+
+
+def _inner_protected_stream(kp):
+    """Return (stream id, stream key) for the database's inner field encryption.
+
+    KDBX3 keeps these in the outer header; KDBX4 keeps them in the inner header
+    that is itself inside the encrypted payload.
+    """
+    if kp.version == (3, 1):
+        header = kp.kdbx.header.value.dynamic_header
+    else:
+        header = kp.kdbx.body.payload.inner_header
+    return header.protected_stream_id.data, header.protected_stream_key.data
+
+
+def _protected_stream_cipher(stream_id, stream_key):
+    """Rebuild the stream cipher KeePass uses for Value[@Protected='True'].
+
+    This mirrors the KeePass2 spec rather than pykeepass internals, so a test
+    that decrypts with it is independent of the library's own read path.
+    """
+    if stream_id == 'salsa20':
+        return Salsa20.new(
+            key=hashlib.sha256(stream_key).digest(),
+            nonce=b'\xE8\x30\x09\x4B\x97\x20\x5D\x2A'
+        )
+    elif stream_id == 'chacha20':
+        key_hash = hashlib.sha512(stream_key).digest()
+        return ChaCha20.new(key=key_hash[:32], nonce=key_hash[32:44])
+    raise unittest.SkipTest('unsupported inner stream {}'.format(stream_id))
+
+
+def _entry_value(entry, key):
+    """Return the Value element of a string field without decrypting it."""
+    return entry._xpath(
+        'String/Key[text()="{}"]/../Value'.format(key), first=True
+    )
+
+
+def _raw_value(tree, entry_uuid_b64, key):
+    """Find Value in the raw (non-unprotected) tree by entry UUID."""
+    results = tree.xpath(
+        "//Entry[UUID/text()='{}']/String[Key/text()='{}']/Value".format(
+            entry_uuid_b64, key
+        )
+    )
+    if len(results) != 1:
+        raise AssertionError(
+            'expected one Value for {!r} in entry {}, found {}'.format(
+                key, entry_uuid_b64, len(results)
+            )
+        )
+    return results[0]
+
+
+def _protected_values(tree):
+    """All Value elements in the raw tree that claim to be protected."""
+    return tree.xpath("//Value[@Protected='True']")
+
+
+def _inner_plaintexts(tree, stream_id, stream_key):
+    """Decrypt every protected Value in the raw tree with the inner stream.
+
+    The KeePass inner protection stream is a single stream cipher over the
+    whole document: each protected value consumes the next bytes of one
+    keystream, in document order.  Decrypting the values one at a time with a
+    fresh cipher is therefore wrong and would misreport correctly encrypted
+    fields.  This walks all of them with one cipher, in the same order the
+    database writer used.
+
+    Returns {(uuid, key): str}.  Every protected value must decrypt and decode;
+    a failure means a Protected flag was written without inner encryption.
+    """
+    cipher = _protected_stream_cipher(stream_id, stream_key)
+    plaintexts = {}
+    for value in _protected_values(tree):
+        # Empty protected fields are stored as an empty Value node.
+        if value.text is None:
+            continue
+        string = value.getparent()
+        entry = string.getparent()
+        try:
+            ciphertext = base64.b64decode(
+                value.text.encode('ascii'), validate=True
+            )
+            plaintext = cipher.decrypt(ciphertext).decode('utf-8')
+        except (binascii.Error, UnicodeDecodeError, ValueError) as error:
+            raise AssertionError(
+                'protected value {!r} of entry {} did not decrypt under the '
+                'inner {} stream ({}: {}); a Protected flag alone does not '
+                'mean the value is encrypted'.format(
+                    string.findtext('Key'),
+                    entry.findtext('UUID'),
+                    stream_id,
+                    type(error).__name__,
+                    error,
+                )
+            )
+        plaintexts[(entry.findtext('UUID'), string.findtext('Key'))] = plaintext
+    return plaintexts
+
+
+class ProtectedCustomFieldTests(unittest.TestCase):
+    """End-to-end protection chain for custom secrets.
+
+    Edit -> save -> reload: a value written with protect=True must reach the
+    persisted inner XML as base64 ciphertext under the database's inner stream,
+    come back out of it unchanged, and fields that were not asked to be
+    protected must keep their original representation.  Saving must not turn a
+    live field object into ciphertext, and neither outer database encryption
+    nor the Protected flag may be accepted as evidence of inner encryption.
+    """
+
+    password = 'password'
+
+    def _open(self, database, keyfile):
+        keyfile = base_dir / keyfile if keyfile else None
+        return PyKeePass(base_dir / database, self.password, keyfile=keyfile)
+
+    def test_protected_secret_is_inner_ciphertext_on_disk(self):
+        """A protect=True value is ciphertext in the saved inner XML."""
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                kp = self._open(database, keyfile)
+                self.assertEqual(kp.version, version)
+                self.assertEqual(kp.encryption_algorithm, outer)
+                stream_id, stream_key = _inner_protected_stream(kp)
+                self.assertEqual(stream_id, inner)
+
+                secret = 'RECOVERY-KEY-{}-0123456789abcdef'.format(database)
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('RecoveryKey', secret, protect=True)
+                entry.set_custom_property('RecoveryKey2', secret, protect=True)
+                entry.set_custom_property('NotProtect', 'plain-visible', protect=False)
+                entry.set_custom_property('DefaultField', 'default-visible')
+
+                buffer = BytesIO()
+                kp.save(buffer)
+                buffer.seek(0)
+
+                # Read the file with pykeepass' inner decryption disabled so
+                # only the outer payload encryption has been undone.
+                with _unprotected_only_reader():
+                    raw_kp = PyKeePass(
+                        buffer, self.password,
+                        keyfile=base_dir / keyfile if keyfile else None,
+                    )
+                raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                self.assertEqual(raw_stream_id, inner)
+                # The inner stream key is rotated on save: the ciphertext in
+                # the file must not be decryptable with the pre-save key.
+                self.assertNotEqual(raw_stream_key, stream_key)
+
+                uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                value = _raw_value(raw_kp.tree, uuid_b64, 'RecoveryKey')
+
+                # The flag alone is not evidence: decrypt independently with
+                # our own inner-stream implementation.
+                self.assertEqual(value.attrib.get('Protected'), 'True')
+                self.assertIsNotNone(value.text)
+
+                # The whole protected-value set must decrypt cleanly under the
+                # single document-wide stream.  Same secret in two fields must
+                # not share ciphertext (the stream advances).
+                plaintexts = _inner_plaintexts(
+                    raw_kp.tree, raw_stream_id, raw_stream_key
+                )
+                self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey')], secret)
+                self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey2')], secret)
+                self.assertNotEqual(
+                    _raw_value(raw_kp.tree, uuid_b64, 'RecoveryKey').text,
+                    _raw_value(raw_kp.tree, uuid_b64, 'RecoveryKey2').text,
+                )
+
+                # Inner encryption is the only thing hiding the secret: the
+                # raw XML (outer layer already decrypted) must not contain it.
+                # A wrong inner cipher must not reveal it either.
+                self.assertNotIn(secret.encode('utf-8'), raw_kp.xml())
+                wrong_stream = 'salsa20' if inner == 'chacha20' else 'chacha20'
+                wrong_cipher = _protected_stream_cipher(
+                    wrong_stream, raw_stream_key
+                )
+                ciphertext = base64.b64decode(
+                    value.text.encode('ascii'), validate=True
+                )
+                self.assertNotEqual(
+                    wrong_cipher.decrypt(ciphertext), secret.encode('utf-8')
+                )
+
+    def test_protected_secret_reads_back_after_reload(self):
+        """Saved protected values reload with their true contents."""
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                kp = self._open(database, keyfile)
+                # A multibyte character and a newline must survive the inner
+                # stream roundtrip (regression coverage for issue 129).
+                secret = 'RECOVERY-KEY-{}-é€\nline2'.format(database)
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('RecoveryKey', secret, protect=True)
+
+                buffer = BytesIO()
+                kp.save(buffer)
+                buffer.seek(0)
+
+                reloaded = PyKeePass(
+                    buffer, self.password,
+                    keyfile=base_dir / keyfile if keyfile else None,
+                )
+                result = reloaded.find_entries(title='recovery-entry', first=True)
+                self.assertEqual(result.get_custom_property('RecoveryKey'), secret)
+                self.assertTrue(result.is_custom_property_protected('RecoveryKey'))
+
+                # pykeepass' reader must yield exactly the plaintext the
+                # independent inner-stream decryptor recovers from the file.
+                with _unprotected_only_reader():
+                    buffer.seek(0)
+                    raw_kp = PyKeePass(
+                        buffer, self.password,
+                        keyfile=base_dir / keyfile if keyfile else None,
+                    )
+                raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                plaintexts = _inner_plaintexts(
+                    raw_kp.tree, raw_stream_id, raw_stream_key
+                )
+                self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey')], secret)
+
+    def test_unprotected_fields_keep_original_representation(self):
+        """Fields not asked for protection stay readable in the inner XML."""
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                kp = self._open(database, keyfile)
+
+                # Set up one field per representation case: an empty string,
+                # explicit protect=False, the default (protect=False), an unset
+                # flag (protected=None), and a protected secret.
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('Plain', '', protect=False)
+                entry.set_custom_property('ExplicitUnprotected', 'other', protect=False)
+                # set_custom_property defaults to protect=False.
+                entry.set_custom_property('DefaultUnprotected', 'default-value')
+                # protected=None leaves the representation unset (no
+                # Protected attribute) when the field did not exist yet.
+                entry._set_string_field('NoFlag', 'no-flag-value', protected=None)
+                entry.set_custom_property('ProtectedSecret', 'hidden', protect=True)
+
+                buffer = BytesIO()
+                kp.save(buffer)
+                buffer.seek(0)
+                with _unprotected_only_reader():
+                    raw_kp = PyKeePass(
+                        buffer, self.password,
+                        keyfile=base_dir / keyfile if keyfile else None,
+                    )
+                uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                raw_xml = raw_kp.tree
+                # Locate the entry and compare each field's representation in
+                # the actual persisted XML.
+                entry_element = raw_xml.xpath(
+                    "//Entry[UUID/text()='{}']".format(uuid_b64)
+                )
+                self.assertEqual(len(entry_element), 1)
+                entry_element = entry_element[0]
+                representations = {
+                    string.findtext('Key'): string.find('Value')
+                    for string in entry_element.findall('String')
+                }
+
+                def assert_repr(key, text, protected):
+                    value = representations[key]
+                    self.assertEqual(value.attrib.get('Protected'), protected)
+                    self.assertEqual(value.text, text)
+
+                # Explicit protect=False and the default are stored as
+                # plaintext with an explicit Protected=False; the unset case
+                # keeps no Protected attribute at all.
+                assert_repr('ExplicitUnprotected', 'other', 'False')
+                assert_repr('DefaultUnprotected', 'default-value', 'False')
+                assert_repr('NoFlag', 'no-flag-value', None)
+                # The protected one is ciphertext under the inner stream, and
+                # its plaintext is absent from the raw XML.
+                self.assertEqual(
+                    representations['ProtectedSecret'].attrib.get('Protected'),
+                    'True',
+                )
+                raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                plaintexts = _inner_plaintexts(
+                    tree=raw_kp.tree,
+                    stream_id=raw_stream_id,
+                    stream_key=raw_stream_key,
+                )
+                self.assertEqual(
+                    plaintexts[(uuid_b64, 'ProtectedSecret')], 'hidden'
+                )
+                self.assertNotIn(b'hidden', raw_kp.xml())
+
+                # Empty unprotected value keeps an empty Value node.
+                self.assertIsNone(representations['Plain'].text)
+                self.assertEqual(
+                    representations['Plain'].attrib.get('Protected'), 'False'
+                )
+
+                # And the library reads each field back with the same content.
+                buffer.seek(0)
+                reloaded = PyKeePass(
+                    buffer, self.password,
+                    keyfile=base_dir / keyfile if keyfile else None,
+                )
+                result = reloaded.find_entries(title='recovery-entry', first=True)
+                self.assertEqual(
+                    result.get_custom_property('DefaultUnprotected'),
+                    'default-value',
+                )
+                self.assertEqual(result.get_custom_property('NoFlag'), 'no-flag-value')
+                self.assertEqual(
+                    result.get_custom_property('ExplicitUnprotected'), 'other'
+                )
+                self.assertEqual(
+                    result.get_custom_property('ProtectedSecret'), 'hidden'
+                )
+                self.assertFalse(
+                    result.is_custom_property_protected('DefaultUnprotected')
+                )
+                self.assertFalse(result.is_custom_property_protected('NoFlag'))
+                self.assertFalse(
+                    result.is_custom_property_protected('ExplicitUnprotected')
+                )
+                self.assertTrue(
+                    result.is_custom_property_protected('ProtectedSecret')
+                )
+
+    def test_save_does_not_mutate_live_field_objects(self):
+        """Saving must not leave the in-memory field holding ciphertext."""
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                kp = self._open(database, keyfile)
+                secret = 'RECOVERY-KEY-{}-live'.format(database)
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('RecoveryKey', secret, protect=True)
+
+                value = _entry_value(entry, 'RecoveryKey')
+                buffer = BytesIO()
+                kp.save(buffer)
+
+                # The very same lxml element that was edited still holds the
+                # plaintext and the Protected flag after the save.
+                self.assertEqual(value.text, secret)
+                self.assertEqual(value.attrib.get('Protected'), 'True')
+                self.assertEqual(
+                    entry.get_custom_property('RecoveryKey'), secret
+                )
+                self.assertIn(secret.encode('utf-8'), kp.xml())
+
+                # Saving twice must produce equivalent, independently
+                # decryptable ciphertext without disturbing the live object.
+                buffer2 = BytesIO()
+                kp.save(buffer2)
+                self.assertEqual(value.text, secret)
+                buffer2.seek(0)
+                with _unprotected_only_reader():
+                    raw_kp = PyKeePass(
+                        buffer2, self.password,
+                        keyfile=base_dir / keyfile if keyfile else None,
+                    )
+                raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                plaintexts = _inner_plaintexts(
+                    raw_kp.tree, raw_stream_id, raw_stream_key
+                )
+                self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey')], secret)
+
+    def test_inner_and_outer_encryption_are_distinct(self):
+        """Undoing the outer layer alone does not yield the field plaintext.
+
+        Outer database encryption already covers the whole payload; this test
+        shows the field is protected again underneath it, so reading through
+        only the outer layer leaves ciphertext and the inner stream is the
+        thing that recovers the plaintext.
+        """
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                kp = self._open(database, keyfile)
+                kdf = kp.kdf_algorithm
+                secret = 'RECOVERY-KEY-{}-layers'.format(database)
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('RecoveryKey', secret, protect=True)
+
+                buffer = BytesIO()
+                kp.save(buffer)
+                buffer.seek(0)
+
+                # With the inner decryption disabled, pykeepass' ordinary read
+                # of the outer layer leaves ciphertext that still has to be
+                # decrypted with the inner stream.
+                with _unprotected_only_reader():
+                    raw_kp = PyKeePass(
+                        buffer, self.password,
+                        keyfile=base_dir / keyfile if keyfile else None,
+                    )
+                uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                raw_value = _raw_value(raw_kp.tree, uuid_b64, 'RecoveryKey')
+                self.assertNotEqual(raw_value.text, secret)
+                self.assertNotIn(secret.encode('utf-8'), raw_kp.xml())
+
+                # A normal read, which applies the inner stream, recovers it.
+                buffer.seek(0)
+                normal_kp = PyKeePass(
+                    buffer, self.password,
+                    keyfile=base_dir / keyfile if keyfile else None,
+                )
+                result = normal_kp.find_entries(title='recovery-entry', first=True)
+                self.assertEqual(result.get_custom_property('RecoveryKey'), secret)
+                self.assertEqual(normal_kp.version, version)
+                self.assertEqual(normal_kp.encryption_algorithm, outer)
+                self.assertEqual(normal_kp.kdf_algorithm, kdf)
+
+                # Decrypting the ciphertext with the inner stream is required,
+                # and it is what returns the plaintext.
+                raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                self.assertEqual(raw_stream_id, inner)
+                plaintexts = _inner_plaintexts(
+                    raw_kp.tree, raw_stream_id, raw_stream_key
+                )
+                self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey')], secret)
+
+
+class ProtectedCustomFieldDiskTests(unittest.TestCase):
+    """Same chain, but through a database file on disk."""
+
+    password = 'password'
+
+    def test_protected_secret_survives_disk_save(self):
+        for database, keyfile, version, outer, inner in PROTECTED_STREAM_FORMATS:
+            with self.subTest(database=database):
+                keyfile_path = base_dir / keyfile if keyfile else None
+                kp = PyKeePass(base_dir / database, self.password, keyfile=keyfile_path)
+                secret = 'RECOVERY-KEY-{}-disk'.format(database)
+                entry = kp.add_entry(kp.root_group, 'recovery-entry', 'u', 'p')
+                entry.set_custom_property('RecoveryKey', secret, protect=True)
+                entry.set_custom_property('PlainField', 'plain-visible', protect=False)
+
+                target = base_dir / 'protected_fields_tmp.kdbx'
+                kp.save(target)
+                try:
+                    reloaded = PyKeePass(
+                        target, self.password, keyfile=keyfile_path
+                    )
+                    result = reloaded.find_entries(title='recovery-entry', first=True)
+                    self.assertEqual(
+                        result.get_custom_property('RecoveryKey'), secret
+                    )
+                    self.assertEqual(
+                        result.get_custom_property('PlainField'), 'plain-visible'
+                    )
+
+                    with _unprotected_only_reader():
+                        raw_kp = PyKeePass(
+                            target, self.password, keyfile=keyfile_path
+                        )
+                    uuid_b64 = base64.b64encode(entry.uuid.bytes).decode('ascii')
+                    raw_stream_id, raw_stream_key = _inner_protected_stream(raw_kp)
+                    self.assertEqual(raw_stream_id, inner)
+                    plaintexts = _inner_plaintexts(
+                        raw_kp.tree, raw_stream_id, raw_stream_key
+                    )
+                    self.assertEqual(plaintexts[(uuid_b64, 'RecoveryKey')], secret)
+                    self.assertNotIn(secret.encode('utf-8'), raw_kp.xml())
+                    self.assertIn(b'plain-visible', raw_kp.xml())
+                finally:
+                    if target.exists():
+                        os.remove(target)
 
 
 class CtxManagerTests(unittest.TestCase):
