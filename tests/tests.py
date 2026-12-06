@@ -1,15 +1,21 @@
 import logging
 import os
 import shutil
+import sys
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
+# make sure the pykeepass package in this repository is the one under test,
+# even if another copy is installed
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
 from pykeepass import PyKeePass, icons
 from pykeepass.entry import Entry
 from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError
+from pykeepass.fieldsource import FieldSource, FieldSourceHop
 from pykeepass.group import Group
 
 """
@@ -554,6 +560,270 @@ class EntryTests3(KDBX3Tests):
         self.assertEqual(broken_entry.deref('username'), None)
         self.assertEqual(broken_entry.deref('password'), None)
         self.kp.delete_entry(broken_entry)
+
+    # ---------- Field source tracing ----------
+
+    def test_field_source_literal(self):
+        """A plain field is reported as literal, with no hops and itself as origin"""
+        entry = self.kp.find_entries(title='foobar_entry', first=True)
+        for field in ('title', 'username', 'password', 'url', 'notes'):
+            source = entry.field_source(field)
+            self.assertEqual(source.status, FieldSource.LITERAL)
+            self.assertTrue(source.is_literal)
+            self.assertEqual(source.hops, ())
+            self.assertEqual(source.depth, 0)
+            self.assertEqual(source.entry_uuid, entry.uuid)
+            self.assertEqual(source.field, field)
+            self.assertEqual(source.origin, FieldSourceHop(entry.uuid, field))
+
+    def test_field_source_direct_and_indirect(self):
+        """Direct and multi-level references are told apart by hop count"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        clone1 = self.kp.find_entries(title='foobar_entry - Clone', first=True)
+        clone2 = self.kp.find_entries(title='foobar_entry - Clone of clone', first=True)
+
+        direct = clone1.field_source('username')
+        self.assertEqual(direct.status, FieldSource.RESOLVED)
+        self.assertEqual(direct.depth, 1)
+        self.assertEqual(direct.hops, (FieldSourceHop(original.uuid, 'username'),))
+        self.assertEqual(direct.origin, FieldSourceHop(original.uuid, 'username'))
+
+        indirect = clone2.field_source('username')
+        self.assertEqual(indirect.status, FieldSource.RESOLVED)
+        self.assertEqual(indirect.depth, 2)
+        self.assertEqual(
+            indirect.hops,
+            (
+                FieldSourceHop(clone1.uuid, 'username'),
+                FieldSourceHop(original.uuid, 'username'),
+            )
+        )
+        # the last hop is the field holding the final value
+        self.assertEqual(indirect.origin, FieldSourceHop(original.uuid, 'username'))
+
+        # password references are traced independently of username references
+        self.assertEqual(
+            clone2.field_source('password').hops,
+            (
+                FieldSourceHop(clone1.uuid, 'password'),
+                FieldSourceHop(original.uuid, 'password'),
+            )
+        )
+
+    def test_field_source_missing(self):
+        """A reference to a nonexistent entry is reported as missing"""
+        entry = self.kp.add_entry(
+            self.kp.root_group,
+            title='missing source',
+            username='{REF:U@I:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}',
+            password='plain',
+        )
+        try:
+            source = entry.field_source('username')
+            self.assertEqual(source.status, FieldSource.MISSING)
+            self.assertTrue(source.is_missing)
+            self.assertEqual(source.hops, ())
+            self.assertIsNone(source.origin)
+            # the broken reference is not confused with plain text
+            self.assertEqual(entry.field_source('password').status, FieldSource.LITERAL)
+            # deref semantics are unchanged for callers
+            self.assertEqual(entry.deref('username'), None)
+        finally:
+            self.kp.delete_entry(entry)
+
+    def test_field_source_circular(self):
+        """Reference loops terminate and are reported as circular"""
+        entry_a = self.kp.add_entry(self.kp.root_group, title='loop a', username='a', password='a')
+        entry_b = self.kp.add_entry(self.kp.root_group, title='loop b', username='b', password='b')
+        try:
+            entry_a.username = '{REF:U@I:%s}' % entry_b.uuid.hex.upper()
+            entry_b.username = '{REF:U@I:%s}' % entry_a.uuid.hex.upper()
+            source = entry_a.field_source('username')
+            self.assertEqual(source.status, FieldSource.CIRCULAR)
+            self.assertTrue(source.is_circular)
+            # the hop that would close the loop is still recorded once
+            self.assertEqual(source.hops, (FieldSourceHop(entry_b.uuid, 'username'),))
+            self.assertIsNone(source.origin)
+            # tracing must not be limited by recursion depth
+            self.assertLess(source.depth, 100)
+        finally:
+            self.kp.delete_entry(entry_a)
+            self.kp.delete_entry(entry_b)
+
+    def test_field_source_self_reference(self):
+        """An entry referencing its own field is circular, not resolved"""
+        entry = self.kp.add_entry(self.kp.root_group, title='self loop', username='x', password='x')
+        try:
+            entry.username = '{REF:U@I:%s}' % entry.uuid.hex.upper()
+            source = entry.field_source('username')
+            self.assertEqual(source.status, FieldSource.CIRCULAR)
+            self.assertEqual(source.depth, 0)
+        finally:
+            self.kp.delete_entry(entry)
+
+    def test_field_source_resolves_by_other_search_fields(self):
+        """References searched by title/username resolve the same way as deref"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        entry = self.kp.add_entry(
+            self.kp.root_group,
+            title='search by title',
+            username='{REF:U@T:%s}' % original.title,
+            password='plain',
+        )
+        try:
+            source = entry.field_source('username')
+            self.assertEqual(source.status, FieldSource.RESOLVED)
+            self.assertEqual(source.hops, (FieldSourceHop(original.uuid, 'username'),))
+            self.assertEqual(entry.deref('username'), original.username)
+        finally:
+            self.kp.delete_entry(entry)
+
+    def test_field_source_contains_no_field_content(self):
+        """Audit records expose only entry UUIDs and field names"""
+        secret = 'super-secret-alice-password'
+        original = self.kp.add_entry(
+            self.kp.root_group,
+            title='audit origin',
+            username='audit user',
+            password=secret,
+        )
+        clone = self.kp.add_entry(
+            self.kp.root_group,
+            title='audit clone',
+            username='{REF:U@I:%s}' % original.uuid.hex.upper(),
+            password='{REF:P@I:%s}' % original.uuid.hex.upper(),
+        )
+        try:
+            for field in ('username', 'password'):
+                source = clone.field_source(field)
+                self.assertEqual(source.status, FieldSource.RESOLVED)
+                serialized = repr(source.as_dict())
+                self.assertNotIn(secret, serialized)
+                self.assertNotIn('audit user', serialized)
+                self.assertNotIn(secret, str(source))
+                self.assertNotIn(secret, repr(source))
+                for hop in source.hops:
+                    self.assertEqual(set(hop.as_dict()), {'uuid', 'field'})
+                    self.assertNotIn(secret, str(hop))
+                    self.assertNotIn(secret, repr(hop))
+            # literal records do not leak either
+            literal = original.field_source('password')
+            self.assertNotIn(secret, repr(literal.as_dict()))
+            self.assertNotIn(secret, str(literal))
+        finally:
+            self.kp.delete_entry(clone)
+            self.kp.delete_entry(original)
+
+    def test_field_source_hops_are_look_up_able(self):
+        """Each hop identifies an entry that can be found again by UUID"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        clone2 = self.kp.find_entries(title='foobar_entry - Clone of clone', first=True)
+        source = clone2.field_source('username')
+        self.assertEqual(source.status, FieldSource.RESOLVED)
+
+        # following the hops recreates the value without reading any content
+        # from the audit record itself
+        current_value = clone2.username
+        for hop in source.hops:
+            found = self.kp.find_entries(uuid=hop.uuid, first=True)
+            self.assertIsNotNone(found, 'hop {} is not findable'.format(hop))
+            self.assertEqual(found.uuid, hop.uuid)
+            expected = '{REF:%s@I:%s}' % (
+                {
+                    'title': 'T', 'username': 'U', 'password': 'P',
+                    'url': 'A', 'notes': 'N', 'uuid': 'I',
+                }[hop.field],
+                hop.uuid.hex.upper(),
+            )
+            self.assertIn(expected, current_value)
+            current_value = getattr(found, hop.field)
+        self.assertEqual(current_value, clone2.deref('username'))
+
+    def test_field_source_all_fields(self):
+        """All standard fields can be traced at once without exposing content"""
+        clone = self.kp.find_entries(title='foobar_entry - Clone', first=True)
+        sources = clone.field_sources()
+        self.assertEqual(set(sources), set(Entry.source_fields))
+        for field, source in sources.items():
+            self.assertIsInstance(source, FieldSource)
+            self.assertEqual(source.field, field)
+            self.assertEqual(source.entry_uuid, clone.uuid)
+
+    def test_field_source_conclusions_distinguishable(self):
+        """Literal, direct, indirect, missing and circular are all distinct"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        clone1 = self.kp.find_entries(title='foobar_entry - Clone', first=True)
+        clone2 = self.kp.find_entries(title='foobar_entry - Clone of clone', first=True)
+        broken = self.kp.add_entry(
+            self.kp.root_group,
+            title='conclusion broken',
+            username='{REF:U@I:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}',
+            password='x',
+        )
+        loop_a = self.kp.add_entry(self.kp.root_group, title='conclusion loop a', username='a', password='x')
+        loop_b = self.kp.add_entry(self.kp.root_group, title='conclusion loop b', username='b', password='x')
+        try:
+            loop_a.username = '{REF:U@I:%s}' % loop_b.uuid.hex.upper()
+            loop_b.username = '{REF:U@I:%s}' % loop_a.uuid.hex.upper()
+            conclusions = {
+                original.field_source('username').kind,
+                clone1.field_source('username').kind,
+                clone2.field_source('username').kind,
+                broken.field_source('username').kind,
+                loop_a.field_source('username').kind,
+            }
+            self.assertEqual(
+                conclusions,
+                {'literal', 'direct', 'indirect', 'missing', 'circular'}
+            )
+            self.assertTrue(clone1.field_source('username').is_direct)
+            self.assertTrue(clone2.field_source('username').is_indirect)
+        finally:
+            self.kp.delete_entry(broken)
+            self.kp.delete_entry(loop_a)
+            self.kp.delete_entry(loop_b)
+
+    def test_field_source_invalid_field(self):
+        """Tracing a non-standard field is rejected"""
+        entry = self.kp.find_entries(title='foobar_entry', first=True)
+        with self.assertRaises(ValueError):
+            entry.field_source('custom_field')
+
+    def test_field_source_pykp_api(self):
+        """The PyKeePass level API works on raw reference strings"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        value = '{REF:U@I:%s}' % original.uuid.hex.upper()
+        source = self.kp.field_source(value)
+        self.assertEqual(source.status, FieldSource.RESOLVED)
+        self.assertEqual(source.hops, (FieldSourceHop(original.uuid, 'username'),))
+        self.assertEqual(self.kp.deref(value), original.username)
+
+        # plain strings and empty values are literal
+        self.assertEqual(self.kp.field_source('plain').status, FieldSource.LITERAL)
+        self.assertEqual(self.kp.field_source('').status, FieldSource.LITERAL)
+        self.assertEqual(self.kp.field_source(None).status, FieldSource.LITERAL)
+
+    def test_deref_and_ref_unchanged(self):
+        """Tracing does not change how callers dereference or create references"""
+        original = self.kp.find_entries(title='foobar_entry', first=True)
+        clone1 = self.kp.find_entries(title='foobar_entry - Clone', first=True)
+        clone2 = self.kp.find_entries(title='foobar_entry - Clone of clone', first=True)
+        prefixed = self.kp.find_entries(
+            title='foobar_entry - Clone with prefix and suffix', first=True
+        )
+        self.assertEqual(self.kp.deref(clone2.username), original.username)
+        self.assertEqual(clone2.deref('username'), original.username)
+        self.assertEqual(clone2.deref('password'), original.password)
+        self.assertEqual(original.ref('username'), clone1.username)
+        self.assertEqual(
+            prefixed.deref('username'),
+            'domain\\{}2'.format(original.username)
+        )
+        # tracing the same fields agrees with the resolved values
+        self.assertEqual(
+            prefixed.field_source('username').hops,
+            (FieldSourceHop(original.uuid, 'username'),)
+        )
 
     def test_set_and_get_fields(self):
         time = datetime.now(timezone.utc).replace(microsecond=0)

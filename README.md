@@ -195,6 +195,51 @@ OTP codes
 799270
 ```
 
+Field references and source tracing
+
+Entries can take the value of a standard field from another entry using a
+[field reference](https://keepass.info/help/base/fieldrefs.html), e.g.
+`{REF:P@I:0123456789ABCDEF0123456789ABCDEF}`.  Resolve references with
+`deref()` and create them with `Entry.ref()` as before:
+
+``` python
+>>> clone = kp.find_entries(title='clone', first=True)
+>>> clone.deref('password')       # resolved field content
+'s3cure_p455w0rd'
+>>> original.ref('password')      # a reference to original's password
+'{REF:P@I:0123456789ABCDEF0123456789ABCDEF}'
+```
+
+For audits, `Entry.field_source()` reports *where* a field's value comes
+from without returning any field content.  The result is a `FieldSource`
+record listing, hop by hop, the UUID and field name of each referenced
+entry, up to the field that holds the final value:
+
+``` python
+>>> src = clone.field_source('password')
+>>> src.status                      # 'literal', 'resolved', 'missing' or 'circular'
+'resolved'
+>>> src.kind                        # 'literal', 'direct', 'indirect', 'missing', 'circular'
+'direct'
+>>> src.depth                       # 1 = direct reference, >1 = indirect
+1
+>>> src.hops                        # only UUIDs and field names, no content
+[FieldSourceHop(uuid=UUID('0123...'), field='password')]
+>>> src.as_dict()                   # safe to write to an audit log
+{'entry_uuid': 'FEDC...', 'field': 'password', 'status': 'resolved',
+ 'kind': 'direct', 'hops': [{'uuid': '0123...', 'field': 'password'}]}
+```
+
+`Entry.field_sources()` traces all standard fields (including `uuid`) at
+once, and `kp.field_source(value, entry_uuid=..., field=...)` traces a raw
+string.  Plain text is reported as `literal`, a reference to an entry that
+does not exist as `missing`, and a reference loop as `circular`; direct and
+multi-level references are both `resolved` but distinguished by `kind`
+(`direct`/`indirect`) and by hop count.  Tracing follows references searched
+by title, username, password, url, notes or UUID, and always terminates even
+for cyclic or very deep chains.  Every hop names an entry that can be found
+again with `kp.find_entries(uuid=hop.uuid)`.
+
 
 # Tests and Debugging
 

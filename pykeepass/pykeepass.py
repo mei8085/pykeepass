@@ -18,6 +18,11 @@ from lxml.builder import E
 
 from .attachment import Attachment
 from .entry import Entry
+from .fieldsource import (
+    FieldSource,
+    FieldSourceHop,
+    FieldSourceStatus,
+)
 from .exceptions import (
     BinaryError,
     CredentialsError,
@@ -35,6 +40,55 @@ logger = logging.getLogger(__name__)
 BLANK_DATABASE_FILENAME = "blank_database.kdbx"
 BLANK_DATABASE_LOCATION = os.path.join(os.path.dirname(os.path.realpath(__file__)), BLANK_DATABASE_FILENAME)
 BLANK_DATABASE_PASSWORD = "password"
+
+# KeePass field reference codes mapped to the entry attribute they address.
+# See https://keepass.info/help/base/fieldrefs.html
+_field_ref_attributes = {
+    'T': 'title',
+    'U': 'username',
+    'P': 'password',
+    'A': 'url',
+    'N': 'notes',
+    'I': 'uuid',
+}
+
+_field_reference_re = re.compile(r'({REF:([TUPANI])@([TUPANI]):([^}]+)})')
+
+
+def _parse_field_references(value):
+    """Return the field references contained in `value`.
+
+    Yields ``(wanted_field, search_in, search_value)`` tuples using the
+    single-letter KeePass field codes.  References are returned in a stable
+    order (deduplicated in their first-seen order) so an audit trace is
+    reproducible.
+    """
+    if not value or not isinstance(value, str):
+        return []
+    seen = []
+    for _ref, wanted_field, search_in, search_value in _field_reference_re.findall(value):
+        key = (wanted_field, search_in, search_value)
+        if key not in seen:
+            seen.append(key)
+    return seen
+
+
+# Ranking used when a trace finds several problems at once.  A loop is the
+# most specific conclusion, followed by an unresolvable target.
+_status_severity = {
+    FieldSourceStatus.LITERAL: 0,
+    FieldSourceStatus.RESOLVED: 1,
+    FieldSourceStatus.MISSING: 2,
+    FieldSourceStatus.CIRCULAR: 3,
+}
+
+
+def _worse_status(current, other):
+    """Keep the more severe of two trace statuses."""
+    if _status_severity[other] > _status_severity[current]:
+        return other
+    return current
+
 
 class PyKeePass:
     """Open a KeePass database
@@ -923,6 +977,121 @@ class PyKeePass:
                 return None
             value = value.replace(ref, getattr(ref_entry, wanted_field))
         return self.deref(value)
+
+    def field_source(self, value, entry_uuid=None, field=None):
+        """Trace where an entry field's value ultimately comes from.
+
+        Unlike `deref`, this does not return the field *content*.  It returns
+        a `FieldSource` audit record listing, hop by hop, the UUID and field
+        name of every entry that was read, up to the field holding the final
+        value.  The record contains no field content, so it can be logged or
+        shown to auditors without leaking secrets.
+
+        References are followed exactly as `deref` resolves them (including
+        searches by title, username, password, url, notes and uuid), but the
+        trace is read-only and always terminates.  A reference chain that
+        loops back on itself is reported as `FieldSourceStatus.CIRCULAR`
+        instead of recursing forever.
+
+        Args:
+            value (`str`): value of the field to trace (usually taken from an
+                `Entry` field)
+            entry_uuid (`uuid.UUID` or `None`): UUID of the entry the value
+                belongs to, recorded on the result for audit purposes
+            field (`str` or `None`): name of the field the value belongs to
+                (e.g. ``'username'`` or ``'password'``)
+
+        Returns:
+            `FieldSource`: audit record with the trace conclusion and hops
+
+        Examples:
+
+        ``` python
+        >>> entry = kp.find_entries(title='clone', first=True)
+        >>> entry.field_source('username')
+        <FieldSource ...:username resolved [<FieldSourceHop ... username>]>
+        >>> entry.field_source('username').status
+        'resolved'
+        ```
+        """
+        hops = []
+        status = self._trace_field_source(value, entry_uuid, field, hops)
+        return FieldSource(entry_uuid, field, status, hops)
+
+    field_provenance = field_source
+
+    def _trace_field_source(self, value, entry_uuid, field, hops):
+        """Walk a field reference chain iteratively, filling `hops`.
+
+        Returns one of the `FieldSourceStatus` constants.  The traversal is
+        iterative and carries a per-branch set of already visited
+        ``(entry uuid, field)`` pairs, so cyclic references terminate.  A
+        second set remembers every pair whose referenced value has already
+        been expanded, so shared sub-chains are not walked again; this keeps
+        the trace linear in the number of referenced fields however the
+        references are arranged.
+        """
+        status = FieldSourceStatus.LITERAL
+        visited = frozenset()
+        if entry_uuid is not None and field is not None:
+            visited = frozenset({(entry_uuid, field)})
+
+        expanded = set()
+        # depth-first traversal; each item is (value, visited-on-this-path)
+        stack = [(value, visited)]
+        while stack:
+            current, current_visited = stack.pop()
+            references = _parse_field_references(current)
+            if not references:
+                continue
+
+            # the field references at least one entry, so it is not literal
+            if status == FieldSourceStatus.LITERAL:
+                status = FieldSourceStatus.RESOLVED
+
+            children = []
+            for wanted_field, search_in, search_value in references:
+                wanted = _field_ref_attributes[wanted_field]
+                search = _field_ref_attributes[search_in]
+                ref_entry = self._resolve_field_reference(search, search_value)
+                if ref_entry is None:
+                    status = _worse_status(status, FieldSourceStatus.MISSING)
+                    continue
+
+                hop_key = (ref_entry.uuid, wanted)
+                if hop_key in current_visited:
+                    # following this hop would loop forever
+                    status = _worse_status(status, FieldSourceStatus.CIRCULAR)
+                    continue
+
+                hops.append(FieldSourceHop(ref_entry.uuid, wanted))
+                if hop_key in expanded:
+                    # its value was already walked for another branch
+                    continue
+                expanded.add(hop_key)
+                children.append((getattr(ref_entry, wanted), current_visited | {hop_key}))
+
+            # push in reverse so siblings are visited left to right
+            for child in reversed(children):
+                stack.append(child)
+
+        return status
+
+    def _resolve_field_reference(self, search_attribute, search_value):
+        """Look up the entry a field reference points at, like `deref` does.
+
+        Returns `None` when no entry matches, including when the reference
+        syntax is well-formed but the search value is not usable (e.g. a
+        malformed UUID or an XPath-invalid search string).  The trace must
+        always produce a conclusion, so lookup errors are treated as
+        unresolvable references.
+        """
+        try:
+            if search_attribute == 'uuid':
+                search_value = uuid.UUID(search_value)
+            return self.find_entries(first=True, **{search_attribute: search_value})
+        except (ValueError, TypeError, KeyError, etree.XPathError):
+            return None
 
 
     # ---------- Credential Changing and Expiry ----------

@@ -187,6 +187,58 @@ class Entry(BaseElement):
         """See `PyKeePass.deref`"""
         return self._kp.deref(getattr(self, attribute))
 
+    # standard fields that can be traced for auditing
+    source_fields = ('title', 'username', 'password', 'url', 'notes', 'otp', 'uuid')
+
+    def field_source(self, field):
+        """Trace where a standard field's value comes from.
+
+        Returns a `FieldSource` record listing, hop by hop, the UUID and
+        field name of each entry the value was read from, up to the entry
+        holding the final value.  A field that is ordinary text is reported
+        as `FieldSourceStatus.LITERAL`, a reference to an entry that does
+        not exist as `FieldSourceStatus.MISSING`, and a reference loop as
+        `FieldSourceStatus.CIRCULAR`.  Direct and multi-level references are
+        both `FieldSourceStatus.RESOLVED` and are distinguished by the
+        number of hops.
+
+        The record contains no field content, so it is safe to log or give
+        to an auditor.
+
+        Args:
+            field (`str`): one of ``'title'``, ``'username'``,
+                ``'password'``, ``'url'``, ``'notes'``, ``'otp'`` or
+                ``'uuid'``
+
+        Returns:
+            `FieldSource`
+
+        Raises:
+            `ValueError`: if `field` is not a traceable standard field
+        """
+        if field not in self.source_fields:
+            raise ValueError(
+                'Cannot trace field {!r}; expected one of {}'.format(
+                    field, ', '.join(self.source_fields)
+                )
+            )
+        return self._kp.field_source(
+            getattr(self, field),
+            entry_uuid=self.uuid,
+            field=field,
+        )
+
+    field_provenance = field_source
+
+    def field_sources(self):
+        """Trace every standard field of this entry.
+
+        Returns:
+            `dict` mapping each standard field name to its `FieldSource`
+            record.  The result contains no field content.
+        """
+        return {field: self.field_source(field) for field in self.source_fields}
+
     @property
     def title(self):
         """get or set entry title"""

@@ -1,3 +1,9 @@
+unreleased
+----------
+- added field source tracing for audits: `Entry.field_source`, `Entry.field_sources` and `PyKeePass.field_source` return `FieldSource` records listing each referenced entry's UUID and field name up to the value's origin, without exposing any field content
+- tracing distinguishes literal text, resolved direct/indirect references, missing reference targets and circular reference chains, and always terminates
+- `deref` and `Entry.ref` behaviour is unchanged
+
 4.2.0 - 2026-08-09
 ------------------
 - fixed #219 - seeds not regenerated on save
