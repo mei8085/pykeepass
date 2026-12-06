@@ -12,6 +12,26 @@ from pykeepass.entry import Entry
 from pykeepass.exceptions import BinaryError, CredentialsError, HeaderChecksumError
 from pykeepass.group import Group
 
+# Shared attachment-pool integrity suite (name/index/byte ownership after
+# pool deletion, save/reopen and the empty-pool boundary).  Imported into
+# this module so ``python -m unittest tests.tests`` runs it too.  The import
+# is defensive: the suite is also a standalone module
+# (``python tests/test_attachment_pool.py``) and must never prevent the
+# original test module from loading in another layout.
+try:
+    from .test_attachment_pool import (
+        AttachmentPoolKDBX3Tests,
+        AttachmentPoolKDBX4Tests,
+    )
+except ImportError:
+    try:  # pragma: no cover - exercised when tests.py is run as a script
+        from test_attachment_pool import (
+            AttachmentPoolKDBX3Tests,
+            AttachmentPoolKDBX4Tests,
+        )
+    except ImportError:  # pragma: no cover
+        pass
+
 """
 Missing Tests:
 
