@@ -40,6 +40,9 @@ Repository = "https://github.com/libkeepass/pykeepass"
 Issues = "https://github.com/libkeepass/pykeepass/issues"
 Changelog = "https://github.com/libkeepass/pykeepass/blob/master/CHANGELOG.rst"
 
+[project.scripts]
+pykeepass-autotype = "pykeepass.autotype:main"
+
 [tool.setuptools]
 packages = ["pykeepass", "pykeepass.kdbx_parsing"]
 include-package-data = true

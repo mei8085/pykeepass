@@ -17,6 +17,7 @@ from lxml import etree
 from lxml.builder import E
 
 from .attachment import Attachment
+from .autotype import build_autotype_inventory, write_autotype_inventory
 from .entry import Entry
 from .exceptions import (
     BinaryError,
@@ -752,6 +753,76 @@ class PyKeePass:
             raise UnableToSendToRecycleBin
         recyclebin_group = self._create_or_get_recyclebin_group()
         self.move_entry( entry, recyclebin_group)
+
+    # ---------- Auto-Type audit ----------
+
+    def autotype_inventory(self):
+        """Generate an auditable inventory of the database's Auto-Type rules.
+
+        Every non-history entry whose effective Auto-Type state is enabled
+        is reported with:
+
+        - its UUID,
+        - its group path (ancestor group names, root group excluded),
+        - the effective default keystroke sequence (entry sequence, then
+          group-level inheritance, then KeePass's built-in default),
+        - every window association with the sequence it actually uses
+          (the association's own sequence, or the inherited entry default
+          when the association sequence is empty).
+
+        Enabled state and sequences are resolved using KeePass's group-
+        and entry-level inheritance rules.  Entries with Auto-Type
+        disabled (explicit entry flag or a disabling group setting) are
+        omitted.
+
+        The report contains Auto-Type configuration and identifiers only;
+        no entry field values (passwords, usernames, URLs, notes, custom
+        properties, ...) are included, and keystroke placeholders are not
+        expanded.
+
+        Returns:
+            `AutoTypeInventory`: list of `AutoTypeEntryReport` dicts in
+            database document order.  The inventory supports
+            ``.to_json()``, ``.to_csv()``, ``.to_text()`` and
+            ``.to_markdown()`` rendering.
+
+        Examples:
+        ``` python
+        >>> inventory = kp.autotype_inventory()
+        >>> for entry in inventory:
+        ...     print(entry['uuid'], entry['group_path_str'],
+        ...           entry['default_sequence'])
+        ...     for assoc in entry['associations']:
+        ...         print('   ', assoc['window'], '->', assoc['sequence'])
+        ```
+        """
+        return build_autotype_inventory(self)
+
+    # Natural-language alias for the same auditable manifest.
+    autotype_manifest = autotype_inventory
+
+    def export_autotype_inventory(self, filename=None, fmt=None):
+        """Export the Auto-Type inventory as a file or rendered string.
+
+        Args:
+            filename (`str`, optional): path of the report file.  If
+                omitted, the rendered report is returned as a string.
+            fmt (`str`, optional): ``'json'``, ``'csv'``, ``'text'`` or
+                ``'markdown'``.  When writing a file and ``fmt`` is
+                ``None``, the format is inferred from the filename
+                extension (``.json``/``.csv``/``.md``/
+                ``.markdown``, otherwise plain text).  When no filename
+                is given, defaults to ``'json'``.
+
+        Returns:
+            `str`: the filename written when ``filename`` is given,
+            otherwise the rendered report content.
+        """
+        inventory = build_autotype_inventory(self)
+        if filename is None:
+            from .autotype import render_inventory
+            return render_inventory(inventory, fmt or 'json')
+        return write_autotype_inventory(inventory, filename, fmt=fmt)
 
     # ---------- Attachments ----------
 

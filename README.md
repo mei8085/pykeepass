@@ -195,6 +195,55 @@ OTP codes
 799270
 ```
 
+Auto-Type audit inventory
+
+The `autotype_inventory()` method builds an auditable list of every entry
+that actually participates in Auto-Type.  Enabled state and default
+sequences are resolved using KeePass's group- and entry-level inheritance
+rules (entry flag → nearest explicit group `EnableAutoType` → enabled by
+default; entry `DefaultSequence` → nearest non-empty group
+`DefaultAutoTypeSequence` → built-in `{USERNAME}{TAB}{PASSWORD}{ENTER}`).
+Entries with Auto-Type disabled are omitted, and the report never contains
+passwords or other entry field values.
+
+``` python
+>>> inventory = kp.autotype_inventory()
+>>> inventory
+AutoTypeInventory(14 entries)
+
+>>> for entry in inventory:
+...     print(entry['uuid'], '|', entry['group_path_str'] or '/',
+...           '|', entry['default_sequence'])
+...     for assoc in entry['associations']:
+...         print('    window={!r} sequence={}'.format(
+...             assoc['window'], assoc['sequence']))
+eb90914e-5dd3-8f78-9669-dd1fb39791dc | / | {USERNAME}{TAB}{PASSWORD}{ENTER}
+5060e2e0-29aa-11e8-8aa8-0021ccb990c2 | / | {USERNAME}{TAB}{PASSWORD}{ENTER}
+    window='TEST' sequence={USERNAME}{TAB}{PASSWORD}{ENTER}
+cc5f7ecd-2a00-48ca-9621-c222a347b0bb | foobar_group | {USERNAME}{TAB}{PASSWORD}{ENTER}
+```
+
+Each association reports the sequence it actually uses: its own
+`KeystrokeSequence` when set, otherwise the entry's resolved default
+sequence.  The inventory renders as JSON, CSV, plain text or Markdown and
+can be written to a file:
+
+``` python
+>>> kp.export_autotype_inventory('autotype-audit.json')   # format from extension
+>>> kp.export_autotype_inventory('autotype-audit.csv', fmt='csv')
+>>> print(kp.export_autotype_inventory(fmt='markdown')) # or return content
+>>> inventory.to_json()
+>>> inventory.to_csv()
+>>> inventory.to_text()
+>>> inventory.to_markdown()
+```
+
+The same export is available from the command line:
+
+``` bash
+python -m pykeepass.autotype db.kdbx --password secret --keyfile key.key \
+    --format markdown --output autotype-audit.md
+```
 
 # Tests and Debugging
 

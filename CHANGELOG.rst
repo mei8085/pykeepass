@@ -1,3 +1,17 @@
+Unreleased
+----------
+- added ``PyKeePass.autotype_inventory()`` which generates an auditable
+  list of Auto-Type-enabled entries with UUID, group path, the effective
+  default sequence (group/entry inheritance and KeePass built-in fallback
+  applied) and every window association with its actually used sequence
+- added ``PyKeePass.export_autotype_inventory()`` and
+  ``pykeepass.autotype.write_autotype_inventory()`` for JSON/CSV/text/
+  Markdown export; added ``python -m pykeepass.autotype`` CLI
+- added ``Entry.autotype_associations`` for enumerating all window
+  associations as raw ``(window, sequence)`` tuples
+- inventory reports contain no entry field values and do not modify the
+  database
+
 4.2.0 - 2026-08-09
 ------------------
 - fixed #219 - seeds not regenerated on save

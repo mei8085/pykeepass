@@ -320,6 +320,32 @@ class Entry(BaseElement):
         self._element.find('AutoType/Association/Window').text = value
 
     @property
+    def autotype_associations(self):
+        """`list` of `tuple`: all Auto-Type window associations of the entry.
+
+        Each tuple is ``(window, keystroke_sequence)`` with the raw
+        ``Window`` and ``KeystrokeSequence`` XML text; missing or empty
+        texts are returned as ``''``.  Unlike :attr:`autotype_window`,
+        which only exposes the first association, this returns every
+        association in document order.  The effective sequence of an
+        association with an empty ``keystroke_sequence`` is the entry's
+        resolved default sequence (see
+        :func:`pykeepass.autotype.effective_default_sequence`).
+        """
+        auto_type = self._element.find('AutoType')
+        if auto_type is None:
+            return []
+        associations = []
+        for association in auto_type.findall('Association'):
+            window = association.find('Window')
+            sequence = association.find('KeystrokeSequence')
+            associations.append((
+                window.text if window is not None and window.text is not None else '',
+                sequence.text if sequence is not None and sequence.text is not None else '',
+            ))
+        return associations
+
+    @property
     def is_a_history_entry(self):
         """`bool`: check if entry is History entry"""
         parent = self._element.getparent()
