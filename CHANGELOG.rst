@@ -1,3 +1,8 @@
+unreleased
+------------------
+- added PyKeePass.find_expiring_entries for read-only expiry inspection
+- added BaseElement.is_expired for expiry checks against an arbitrary reference time
+
 4.2.0 - 2026-08-09
 ------------------
 - fixed #219 - seeds not regenerated on save

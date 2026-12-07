@@ -342,6 +342,187 @@ class EntryFindTests3(KDBX3Tests):
         self.assertIsInstance(e.__repr__(), str)
 
 
+class ExpiryInspectionTests3(KDBX3Tests):
+
+    # ---------- Read-only expiry inspection -----------
+
+    reference_time = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _add_expiring_entries(self):
+        kp = self.kp_tmp
+        ref = self.reference_time
+        group = kp.find_groups(name='foobar_group', first=True)
+        entries = {}
+        entries['expired'] = kp.add_entry(
+            kp.root_group, 'inspection_expired', 'user', 'pass',
+            expiry_time=ref - timedelta(days=1)
+        )
+        entries['soon'] = kp.add_entry(
+            group, 'inspection_soon', 'user', 'pass',
+            expiry_time=ref + timedelta(days=2)
+        )
+        entries['future'] = kp.add_entry(
+            kp.root_group, 'inspection_future', 'user', 'pass',
+            expiry_time=ref + timedelta(days=10)
+        )
+        entries['noexpiry'] = kp.add_entry(
+            kp.root_group, 'inspection_noexpiry', 'user', 'pass'
+        )
+        return entries
+
+    def test_find_expiring_entries(self):
+        entries = self._add_expiring_entries()
+        ref = self.reference_time
+
+        # days=0 finds only already expired entries
+        results = self.kp_tmp.find_expiring_entries(reference_time=ref, days=0)
+        self.assertEqual([e.uuid for e in results], [entries['expired'].uuid])
+
+        # days=7 finds expired and soon-to-expire, sorted by expiry time
+        results = self.kp_tmp.find_expiring_entries(reference_time=ref, days=7)
+        self.assertEqual(
+            [e.uuid for e in results],
+            [entries['expired'].uuid, entries['soon'].uuid]
+        )
+
+        # days=30 also catches the entry expiring in 10 days
+        results = self.kp_tmp.find_expiring_entries(reference_time=ref, days=30)
+        self.assertEqual(
+            [e.uuid for e in results],
+            [entries['expired'].uuid, entries['soon'].uuid,
+             entries['future'].uuid]
+        )
+
+    def test_find_expiring_entries_result_data(self):
+        entries = self._add_expiring_entries()
+        ref = self.reference_time
+
+        results = self.kp_tmp.find_expiring_entries(reference_time=ref, days=7)
+        expired, soon = results
+
+        # caller gets uuid, group path and expiry time for each record
+        self.assertEqual(expired.uuid, entries['expired'].uuid)
+        self.assertEqual(expired.path, ['inspection_expired'])
+        self.assertEqual(expired.group.path, [])
+        self.assertEqual(
+            expired.expiry_time, ref - timedelta(days=1)
+        )
+
+        self.assertEqual(soon.uuid, entries['soon'].uuid)
+        self.assertEqual(soon.path, ['foobar_group', 'inspection_soon'])
+        self.assertEqual(soon.group.path, ['foobar_group'])
+        self.assertEqual(soon.expiry_time, ref + timedelta(days=2))
+
+        # expired judgement at the reference moment matches KeePass display
+        self.assertTrue(expired.is_expired(ref))
+        self.assertFalse(soon.is_expired(ref))
+
+    def test_find_expiring_entries_timezone(self):
+        # the same reference instant expressed in any timezone (or naive,
+        # assumed UTC) must give identical results
+        self._add_expiring_entries()
+        ref = self.reference_time
+
+        expected = self.kp_tmp.find_expiring_entries(reference_time=ref, days=7)
+        expected_uuids = [e.uuid for e in expected]
+
+        for tz in (timezone(offset=timedelta(hours=8)),
+                   timezone(offset=timedelta(hours=-5)),
+                   timezone.utc):
+            results = self.kp_tmp.find_expiring_entries(
+                reference_time=ref.astimezone(tz), days=7
+            )
+            self.assertEqual([e.uuid for e in results], expected_uuids)
+
+        naive = ref.replace(tzinfo=None)
+        results = self.kp_tmp.find_expiring_entries(
+            reference_time=naive, days=7
+        )
+        self.assertEqual([e.uuid for e in results], expected_uuids)
+
+    def test_find_expiring_entries_default_reference(self):
+        # with no reference_time, inspection happens at the current time
+        now = datetime.now(timezone.utc)
+        self.kp_tmp.add_entry(
+            self.kp_tmp.root_group, 'inspection_now_expired', 'user', 'pass',
+            expiry_time=now - timedelta(hours=1)
+        )
+        self.kp_tmp.add_entry(
+            self.kp_tmp.root_group, 'inspection_now_soon', 'user', 'pass',
+            expiry_time=now + timedelta(hours=12)
+        )
+        results = self.kp_tmp.find_expiring_entries(days=0)
+        self.assertEqual(
+            [e.title for e in results], ['inspection_now_expired']
+        )
+        results = self.kp_tmp.find_expiring_entries(days=1)
+        self.assertEqual(
+            [e.title for e in results],
+            ['inspection_now_expired', 'inspection_now_soon']
+        )
+
+    def test_find_expiring_entries_group_scope(self):
+        entries = self._add_expiring_entries()
+        ref = self.reference_time
+        group = self.kp_tmp.find_groups(name='foobar_group', first=True)
+
+        results = self.kp_tmp.find_expiring_entries(
+            reference_time=ref, days=7, group=group
+        )
+        self.assertEqual([e.uuid for e in results], [entries['soon'].uuid])
+
+    def test_expiry_inspection_is_readonly(self):
+        entries = self._add_expiring_entries()
+        ref = self.reference_time
+
+        def snapshot(kp):
+            return {
+                e.uuid: (
+                    e.atime,
+                    e.mtime,
+                    e._element.find('Times').find('UsageCount').text,
+                )
+                for e in kp.entries
+            }
+
+        before = snapshot(self.kp_tmp)
+        with open(self.kp_tmp.filename, 'rb') as f:
+            file_bytes_before = f.read()
+
+        self.kp_tmp.find_expiring_entries(reference_time=ref, days=30)
+        for entry in self.kp_tmp.entries:
+            entry.is_expired(ref)
+            entry.expired
+
+        self.assertEqual(snapshot(self.kp_tmp), before)
+        with open(self.kp_tmp.filename, 'rb') as f:
+            self.assertEqual(f.read(), file_bytes_before)
+
+    def test_is_expired_matches_expired_property(self):
+        # is_expired() defaults to the current time, same as the
+        # expired property shown by the KeePass client
+        now = datetime.now(timezone.utc)
+        expired_entry = self.kp_tmp.add_entry(
+            self.kp_tmp.root_group, 'inspection_consistency_1', 'user', 'pass',
+            expiry_time=now - timedelta(hours=1)
+        )
+        valid_entry = self.kp_tmp.add_entry(
+            self.kp_tmp.root_group, 'inspection_consistency_2', 'user', 'pass',
+            expiry_time=now + timedelta(hours=1)
+        )
+        self.assertEqual(expired_entry.is_expired(), expired_entry.expired)
+        self.assertEqual(valid_entry.is_expired(), valid_entry.expired)
+        self.assertTrue(expired_entry.expired)
+        self.assertFalse(valid_entry.expired)
+
+        # entries without the expires flag are never expired
+        plain_entry = self.kp_tmp.add_entry(
+            self.kp_tmp.root_group, 'inspection_consistency_3', 'user', 'pass'
+        )
+        self.assertFalse(plain_entry.is_expired())
+        self.assertFalse(plain_entry.is_expired(now + timedelta(days=365)))
+
+
 class GroupFindTests3(KDBX3Tests):
 
     # ---------- Finding groups -----------
@@ -1095,6 +1276,9 @@ class BugRegressionTests3(KDBX3Tests):
         self.assertEqual(e._is_property_protected('XYZ'), False)
 
 class EntryFindTests4(KDBX4Tests, EntryFindTests3):
+    pass
+
+class ExpiryInspectionTests4(KDBX4Tests, ExpiryInspectionTests3):
     pass
 
 class GroupFindTests4(KDBX4Tests, GroupFindTests3):

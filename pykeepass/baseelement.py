@@ -114,15 +114,38 @@ class BaseElement:
         d = self._element.find('Times').find('Expires')
         d.text = 'True' if value else 'False'
 
-    @property
-    def expired(self):
+    def is_expired(self, reference_time=None):
+        """Check whether this element is expired at a given moment.
+
+        Matches the KeePass client: an element is expired when its `expires`
+        flag is set and its expiry time is before `reference_time`.  Times
+        are compared as absolute (UTC) instants, so `reference_time` may
+        carry any timezone and the conclusion is the same regardless of
+        whether the database is KDBX3 or KDBX4.
+
+        Args:
+            reference_time (`datetime.datetime`, optional): moment to check
+                against.  Naive datetimes are assumed to be UTC.  Defaults
+                to the current time.
+
+        Returns:
+            `bool`
+        """
+        if reference_time is None:
+            reference_time = datetime.now(timezone.utc)
+        elif reference_time.tzinfo is None:
+            reference_time = reference_time.replace(tzinfo=timezone.utc)
+
         if self.expires:
-            return (
-                datetime.now(timezone.utc) >
-                self.expiry_time
-            )
+            expiry_time = self.expiry_time
+            if expiry_time is not None:
+                return reference_time > expiry_time
 
         return False
+
+    @property
+    def expired(self):
+        return self.is_expired()
 
     @property
     def expiry_time(self):

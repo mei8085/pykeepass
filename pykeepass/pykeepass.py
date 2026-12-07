@@ -660,6 +660,66 @@ class PyKeePass:
 
         return res
 
+    def find_expiring_entries(self, reference_time=None, days=0, group=None,
+                              recursive=True):
+        """Find entries already expired or expiring within a given window.
+
+        This is a read-only inspection: no entry is touched, so access time,
+        modification time and usage count of every entry are left unchanged,
+        and the database file is not modified.
+
+        Expiry is judged the same way the KeePass client displays it: an
+        entry counts when its `expires` flag is set and its expiry time lies
+        at or before the end of the inspection window.  All times are
+        compared as absolute (UTC) instants, so `reference_time` may carry
+        any timezone and the same data gives the same conclusion whether it
+        is stored as KDBX3 or KDBX4.
+
+        Args:
+            reference_time (`datetime.datetime`, optional): moment the
+                inspection refers to.  May carry any timezone; naive
+                datetimes are assumed to be UTC.  Defaults to the current
+                time.
+            days (`int` or `float`, optional): how many days ahead of
+                `reference_time` to look.  With the default `0`, only
+                entries already expired at `reference_time` are returned.
+            group (`Group`, optional): restrict the inspection to this group
+            recursive (`bool`): search recursively (default `True`)
+
+        Returns:
+            `list` of `Entry`: matching entries sorted by expiry time
+            (soonest first).  For each entry, `uuid`, `path` (containing
+            group path followed by the entry title) and `expiry_time`
+            identify the record, and `entry.is_expired(reference_time)`
+            tells whether it is already expired at the reference moment.
+
+        Examples:
+
+        ``` python
+        >>> for entry in kp.find_expiring_entries(days=30):
+        ...     print(entry.uuid, entry.path, entry.expiry_time)
+        ```
+        """
+
+        if reference_time is None:
+            reference_time = datetime.now(timezone.utc)
+        elif reference_time.tzinfo is None:
+            reference_time = reference_time.replace(tzinfo=timezone.utc)
+        else:
+            reference_time = reference_time.astimezone(timezone.utc)
+
+        horizon = reference_time + timedelta(days=days)
+
+        results = [
+            entry for entry in self.find_entries(group=group, recursive=recursive)
+            if entry.expires
+            and entry.expiry_time is not None
+            and entry.expiry_time <= horizon
+        ]
+        results.sort(key=lambda entry: entry.expiry_time)
+
+        return results
+
 
     def add_entry(self, destination_group, title, username,
                   password, url=None, notes=None, expiry_time=None,
