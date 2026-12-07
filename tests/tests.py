@@ -473,6 +473,669 @@ class RecycleBinTests3(KDBX3Tests):
         self.assertEqual( len(self.kp.recyclebin_group.entries), 0)
 
 
+class GroupScopedEntryFindTests3(KDBX3Tests):
+    """Group-scoped entry retrieval: ``find_entries(group=..., recursive=...)``
+
+    Each test builds two departments from an emptied database. Both departments
+    reuse the same entry titles, and entries inside one group are told apart
+    only by tags; both also contain a subgroup named ``team-east``.  Assertions
+    pin the exact set of returned entry UUIDs, which is what a delegated
+    inventory tool would expose for one group.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._build_fixture()
+
+    def _build_fixture(self):
+        kp = self.kp
+        # remove the bundled records so unscoped queries contain only fixture
+        kp.empty_group(kp.root_group)
+
+        g = self.groups = {'root': kp.root_group}
+        g['a'] = kp.add_group(g['root'], 'department-a')
+        g['a_east'] = kp.add_group(g['a'], 'team-east')
+        g['a_nested'] = kp.add_group(g['a_east'], 'nested')
+        g['a_deep'] = kp.add_group(g['a_nested'], 'deep')
+        g['a_west'] = kp.add_group(g['a'], 'team-west')
+        g['b'] = kp.add_group(g['root'], 'department-b')
+        g['b_east'] = kp.add_group(g['b'], 'team-east')
+
+        e = self.entries = {}
+
+        def add(key, group, title, username, tags, **kwargs):
+            e[key] = kp.add_entry(group, title=title, username=username,
+                                  password='password', tags=tags, **kwargs)
+
+        # department-a, directly inside the delegated group
+        add('a_vpn_prod', g['a'], 'vpn', 'alice', ['prod'])
+        add('a_vpn_staging', g['a'], 'vpn', 'bob', ['staging'])
+        add('a_db_prod_eu', g['a'], 'db', 'carol', ['prod', 'eu'])
+        add('a_db_prod', g['a'], 'db', 'dave', ['prod'])
+        add('a_db_production', g['a'], 'db', 'erin', ['production'])
+        # same title *and* username in one group: only the tags differ
+        add('a_portal_prod', g['a'], 'portal', 'shared', ['prod'])
+        add('a_portal_staging', g['a'], 'portal', 'shared', ['staging'],
+            force_creation=True)
+        # department-a, in subgroups of increasing depth
+        add('a_east_vpn_prod', g['a_east'], 'vpn', 'frank', ['prod'])
+        add('a_east_db_staging', g['a_east'], 'db', 'grace', ['staging'])
+        add('nested_vpn_staging', g['a_nested'], 'vpn', 'heidi', ['staging'])
+        add('nested_db_prod_eu', g['a_nested'], 'db', 'ivan', ['prod', 'eu'])
+        add('deep_vpn_eu', g['a_deep'], 'vpn', 'judy', ['eu'])
+        add('a_west_vpn_prod', g['a_west'], 'vpn', 'karl', ['prod'])
+        # department-b repeats the same titles to prove the scopes stay apart
+        add('b_vpn_prod', g['b'], 'vpn', 'laura', ['prod'])
+        add('b_db_prod_eu', g['b'], 'db', 'mike', ['prod', 'eu'])
+        add('b_east_vpn_staging', g['b_east'], 'vpn', 'nina', ['staging'])
+        add('b_east_db_prod', g['b_east'], 'db', 'oscar', ['prod'])
+
+        self.a_direct = ('a_vpn_prod', 'a_vpn_staging', 'a_db_prod_eu',
+                         'a_db_prod', 'a_db_production', 'a_portal_prod',
+                         'a_portal_staging')
+        self.a_east = ('a_east_vpn_prod', 'a_east_db_staging')
+        self.a_nested = ('nested_vpn_staging', 'nested_db_prod_eu')
+        self.a_deep = ('deep_vpn_eu',)
+        self.a_west = ('a_west_vpn_prod',)
+        self.a_all = (self.a_direct + self.a_east + self.a_nested +
+                      self.a_deep + self.a_west)
+        self.b_direct = ('b_vpn_prod', 'b_db_prod_eu')
+        self.b_east = ('b_east_vpn_staging', 'b_east_db_prod')
+        self.b_all = self.b_direct + self.b_east
+        self.all = self.a_all + self.b_all
+
+        # fixture sanity: the database now holds exactly these entries
+        self.assertEqual({x.uuid for x in kp.entries},
+                         self._expected(*self.all))
+
+    def _expected(self, *keys):
+        return {self.entries[key].uuid for key in keys}
+
+    def _found_in(self, kp, group, recursive, **kwargs):
+        results = kp.find_entries(group=group, recursive=recursive, **kwargs)
+        for entry in results:
+            self.assertIsInstance(entry, Entry)
+        uuids = [entry.uuid for entry in results]
+        self.assertEqual(len(uuids), len(set(uuids)),
+                         'find_entries returned duplicate entries')
+        return set(uuids)
+
+    def _found(self, group, recursive, **kwargs):
+        return self._found_in(self.kp, group, recursive, **kwargs)
+
+    def test_scope_boundaries_recursive_vs_non_recursive(self):
+        cases = [
+            ('a', False, self.a_direct),
+            ('a', True, self.a_all),
+            ('a_east', False, self.a_east),
+            ('a_east', True, self.a_east + self.a_nested + self.a_deep),
+            ('a_nested', False, self.a_nested),
+            ('a_nested', True, self.a_nested + self.a_deep),
+            ('a_deep', False, self.a_deep),
+            ('a_deep', True, self.a_deep),
+            ('a_west', False, self.a_west),
+            ('a_west', True, self.a_west),
+            ('b', False, self.b_direct),
+            ('b', True, self.b_all),
+            ('b_east', False, self.b_east),
+            ('b_east', True, self.b_east),
+        ]
+        for name, recursive, labels in cases:
+            with self.subTest(group=name, recursive=recursive):
+                self.assertEqual(
+                    self._found(self.groups[name], recursive),
+                    self._expected(*labels)
+                )
+
+    def test_scope_without_group_and_at_root(self):
+        all_uuids = self._expected(*self.all)
+        # no group means the whole database; recursion still has to be asked for
+        self.assertEqual(self._found(None, True), all_uuids)
+        self.assertEqual(self._found(None, False), set())
+        # root has no entries of its own; its recursive view is the whole db
+        self.assertEqual(self._found(self.groups['root'], True), all_uuids)
+        self.assertEqual(self._found(self.groups['root'], False), set())
+        self.assertEqual({e.uuid for e in self.kp.entries}, all_uuids)
+        self.assertEqual(len(self.kp.entries), len(self.all))
+
+    def test_same_title_in_one_group_separated_by_tags(self):
+        g = self.groups['a']
+        for recursive in (False, True):
+            with self.subTest(recursive=recursive):
+                self.assertEqual(
+                    self._found(g, recursive, title='portal'),
+                    self._expected('a_portal_prod', 'a_portal_staging')
+                )
+                self.assertEqual(
+                    self._found(g, recursive, title='portal',
+                                username='shared'),
+                    self._expected('a_portal_prod', 'a_portal_staging')
+                )
+        self.assertEqual(self._found(g, False, title='portal', tags=['prod']),
+                         self._expected('a_portal_prod'))
+        self.assertEqual(self._found(g, False, title='portal', tags=['staging']),
+                         self._expected('a_portal_staging'))
+        self.assertEqual(self._found(g, True, title='portal', tags=['prod']),
+                         self._expected('a_portal_prod'))
+        self.assertEqual(self._found(g, True, title='portal',
+                                     tags=['staging']),
+                         self._expected('a_portal_staging'))
+        # both tags are required, so this conjunction matches nothing here
+        self.assertEqual(
+            self._found(g, False, title='portal', tags=['prod', 'staging']),
+            set()
+        )
+
+    def test_same_title_across_subgroups_follows_scope(self):
+        g = self.groups
+        self.assertEqual(
+            self._found(g['a'], False, title='vpn'),
+            self._expected('a_vpn_prod', 'a_vpn_staging')
+        )
+        self.assertEqual(
+            self._found(g['a'], True, title='vpn'),
+            self._expected('a_vpn_prod', 'a_vpn_staging', 'a_east_vpn_prod',
+                           'nested_vpn_staging', 'deep_vpn_eu',
+                           'a_west_vpn_prod')
+        )
+        self.assertEqual(
+            self._found(g['a'], False, title='db'),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production')
+        )
+        self.assertEqual(
+            self._found(g['a'], True, title='db'),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production',
+                           'a_east_db_staging', 'nested_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g['a_east'], False, title='db'),
+            self._expected('a_east_db_staging')
+        )
+        self.assertEqual(
+            self._found(g['a_east'], True, title='db'),
+            self._expected('a_east_db_staging', 'nested_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g['a_nested'], False, title='vpn'),
+            self._expected('nested_vpn_staging')
+        )
+        self.assertEqual(
+            self._found(g['a_nested'], True, title='vpn'),
+            self._expected('nested_vpn_staging', 'deep_vpn_eu')
+        )
+        self.assertEqual(self._found(g['a_deep'], False, title='vpn'),
+                         self._expected('deep_vpn_eu'))
+        self.assertEqual(self._found(g['a_deep'], False, title='db'), set())
+
+    def test_identical_titles_in_other_department_stay_out_of_scope(self):
+        g = self.groups
+        # department-b holds the same titles, visible only inside department-b
+        self.assertEqual(self._found(g['b'], False, title='vpn'),
+                         self._expected('b_vpn_prod'))
+        self.assertEqual(self._found(g['b'], True, title='vpn'),
+                         self._expected('b_vpn_prod', 'b_east_vpn_staging'))
+        self.assertEqual(self._found(g['b'], False, title='db'),
+                         self._expected('b_db_prod_eu'))
+        self.assertEqual(self._found(g['b'], True, title='db'),
+                         self._expected('b_db_prod_eu', 'b_east_db_prod'))
+        # department-a never sees department-b records, recursive or not
+        self.assertEqual(self._found(g['a'], False, title='vpn'),
+                         self._expected('a_vpn_prod', 'a_vpn_staging'))
+        self.assertEqual(
+            self._found(g['a'], True, title='vpn'),
+            self._expected('a_vpn_prod', 'a_vpn_staging', 'a_east_vpn_prod',
+                           'nested_vpn_staging', 'deep_vpn_eu',
+                           'a_west_vpn_prod')
+        )
+        self.assertEqual(self._found(g['a'], False, title='db'),
+                         self._expected('a_db_prod_eu', 'a_db_prod',
+                                        'a_db_production'))
+        self.assertEqual(
+            self._found(g['a'], True, title='db'),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production',
+                           'a_east_db_staging', 'nested_db_prod_eu')
+        )
+
+        # both departments contain a subgroup with the same name; searching
+        # for that name returns both, but each scope sees only its own entries
+        east_groups = self.kp.find_groups(name='team-east')
+        self.assertEqual(len(east_groups), 2)
+        self.assertEqual(
+            {grp.uuid for grp in east_groups},
+            {g['a_east'].uuid, g['b_east'].uuid}
+        )
+        per_group = {frozenset(self._found(grp, False, title='vpn'))
+                     for grp in east_groups}
+        self.assertEqual(per_group, {
+            frozenset(self._expected('a_east_vpn_prod')),
+            frozenset(self._expected('b_east_vpn_staging')),
+        })
+
+    def test_tag_filters_are_conjunctions_over_substrings(self):
+        g = self.groups['a']
+        cases = [
+            (False, ['prod'],
+             ('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod', 'a_db_production',
+              'a_portal_prod')),
+            (True, ['prod'],
+             ('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod', 'a_db_production',
+              'a_portal_prod', 'a_east_vpn_prod', 'nested_db_prod_eu',
+              'a_west_vpn_prod')),
+            (False, ['staging'], ('a_vpn_staging', 'a_portal_staging')),
+            (True, ['staging'],
+             ('a_vpn_staging', 'a_portal_staging', 'a_east_db_staging',
+              'nested_vpn_staging')),
+            (False, ['eu'], ('a_db_prod_eu',)),
+            (True, ['eu'],
+             ('a_db_prod_eu', 'nested_db_prod_eu', 'deep_vpn_eu')),
+            (False, ['prod', 'eu'], ('a_db_prod_eu',)),
+            (True, ['prod', 'eu'], ('a_db_prod_eu', 'nested_db_prod_eu')),
+            (True, ['eu', 'prod'], ('a_db_prod_eu', 'nested_db_prod_eu')),
+            # conjunction: no entry carries both tags
+            (False, ['prod', 'staging'], ()),
+            (True, ['prod', 'staging'], ()),
+            # documented limitation: tags match substrings, not exact tokens
+            (False, ['pro'],
+             ('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod', 'a_db_production',
+              'a_portal_prod')),
+            (False, ['Prod'], ()),  # matching is case sensitive
+            # documented limitation: tags have no regular expression support
+            (False, ['prod.*'], ()),
+            (True, ['prod.*'], ()),
+        ]
+        for recursive, tags, labels in cases:
+            with self.subTest(recursive=recursive, tags=tags):
+                self.assertEqual(
+                    self._found(g, recursive, tags=tags),
+                    self._expected(*labels)
+                )
+        # regex=True is not applied to the tag argument either
+        self.assertEqual(self._found(g, False, tags=['prod.*'], regex=True),
+                         set())
+        self.assertEqual(
+            self._found(g, True, tags=['prod'], regex=True),
+            self._expected('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_east_vpn_prod', 'nested_db_prod_eu',
+                           'a_west_vpn_prod')
+        )
+
+    def test_same_title_and_tag_filters_combined(self):
+        g = self.groups['a']
+        self.assertEqual(self._found(g, False, title='vpn', tags=['prod']),
+                         self._expected('a_vpn_prod'))
+        self.assertEqual(self._found(g, True, title='vpn', tags=['prod']),
+                         self._expected('a_vpn_prod', 'a_east_vpn_prod',
+                                        'a_west_vpn_prod'))
+        self.assertEqual(self._found(g, False, title='vpn', tags=['staging']),
+                         self._expected('a_vpn_staging'))
+        self.assertEqual(self._found(g, True, title='vpn', tags=['staging']),
+                         self._expected('a_vpn_staging', 'nested_vpn_staging'))
+        self.assertEqual(self._found(g, True, title='vpn', tags=['eu']),
+                         self._expected('deep_vpn_eu'))
+        self.assertEqual(self._found(g, True, title='vpn', tags=['prod', 'eu']),
+                         set())
+        self.assertEqual(
+            self._found(g, False, title='db', tags=['prod']),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production')
+        )
+        self.assertEqual(
+            self._found(g, True, title='db', tags=['prod']),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production',
+                           'nested_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g, False, title='db', tags=['prod', 'eu']),
+            self._expected('a_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g, True, title='db', tags=['prod', 'eu']),
+            self._expected('a_db_prod_eu', 'nested_db_prod_eu')
+        )
+        self.assertEqual(self._found(g, False, title='db', tags=['staging']),
+                         set())
+        self.assertEqual(self._found(g, True, title='db', tags=['staging']),
+                         self._expected('a_east_db_staging'))
+        # same title and tag in department-b only show up inside department-b
+        b = self.groups['b']
+        self.assertEqual(self._found(b, False, title='db', tags=['prod', 'eu']),
+                         self._expected('b_db_prod_eu'))
+        self.assertEqual(self._found(b, True, title='db', tags=['prod', 'eu']),
+                         self._expected('b_db_prod_eu'))
+        self.assertEqual(self._found(b, False, title='db', tags=['prod']),
+                         self._expected('b_db_prod_eu'))
+        self.assertEqual(self._found(b, True, title='db', tags=['prod']),
+                         self._expected('b_db_prod_eu', 'b_east_db_prod'))
+
+    def test_title_filter_exact_and_regex_under_scope(self):
+        g = self.groups['a']
+        # title matching is exact unless regex=True is requested
+        self.assertEqual(self._found(g, True, title='VPN'), set())
+        self.assertEqual(self._found(g, True, title='production'), set())
+        self.assertEqual(
+            self._found(g, True, title='VPN', regex=True, flags='i'),
+            self._expected('a_vpn_prod', 'a_vpn_staging', 'a_east_vpn_prod',
+                           'nested_vpn_staging', 'deep_vpn_eu',
+                           'a_west_vpn_prod')
+        )
+        self.assertEqual(
+            self._found(g, False, title='vp.*', regex=True),
+            self._expected('a_vpn_prod', 'a_vpn_staging')
+        )
+        self.assertEqual(
+            self._found(g, False, title='DB', regex=True, flags='i'),
+            self._expected('a_db_prod_eu', 'a_db_prod', 'a_db_production')
+        )
+        # 'production' is a tag, not a title
+        self.assertEqual(self._found(g, False, title='db', tags=['production']),
+                         self._expected('a_db_production'))
+
+    def test_uuid_lookup_within_and_outside_scope(self):
+        g = self.groups
+        b_vpn = self.entries['b_vpn_prod'].uuid
+        b_db_east = self.entries['b_east_db_prod'].uuid
+        deep_vpn = self.entries['deep_vpn_eu'].uuid
+        nested_db = self.entries['nested_db_prod_eu'].uuid
+
+        # a record in department-b is invisible from department-a on both scopes
+        for recursive in (False, True):
+            with self.subTest(recursive=recursive):
+                self.assertEqual(self._found(g['a'], recursive, uuid=b_vpn),
+                                 set())
+        # it is visible inside department-b
+        self.assertEqual(self._found(g['b'], False, uuid=b_vpn), {b_vpn})
+        self.assertEqual(self._found(g['b'], True, uuid=b_vpn), {b_vpn})
+        self.assertEqual(self._found(g['b_east'], False, uuid=b_db_east),
+                         {b_db_east})
+        self.assertEqual(self._found(g['b'], True, uuid=b_db_east),
+                         {b_db_east})
+
+        # deep descendant: excluded by direct scopes, included by recursive ones
+        self.assertEqual(self._found(g['a'], False, uuid=deep_vpn), set())
+        self.assertEqual(self._found(g['a'], True, uuid=deep_vpn), {deep_vpn})
+        self.assertEqual(self._found(g['a_east'], False, uuid=deep_vpn), set())
+        self.assertEqual(self._found(g['a_east'], True, uuid=deep_vpn),
+                         {deep_vpn})
+        self.assertEqual(self._found(g['a_nested'], False, uuid=deep_vpn),
+                         set())
+        self.assertEqual(self._found(g['a_nested'], True, uuid=deep_vpn),
+                         {deep_vpn})
+        self.assertEqual(self._found(g['a_deep'], False, uuid=deep_vpn),
+                         {deep_vpn})
+        self.assertEqual(self._found(g['b'], True, uuid=deep_vpn), set())
+        self.assertEqual(self._found(g['a'], False, uuid=nested_db), set())
+        self.assertEqual(self._found(g['a'], True, uuid=nested_db),
+                         {nested_db})
+
+        # no group searches the whole database, and still needs recursion
+        self.assertEqual(self._found(None, False, uuid=b_vpn), set())
+        self.assertEqual(self._found(None, True, uuid=b_vpn), {b_vpn})
+        self.assertEqual(self._found(g['root'], False, uuid=b_vpn), set())
+        self.assertEqual(self._found(g['root'], True, uuid=b_vpn), {b_vpn})
+
+    def test_first_match_respects_scope(self):
+        g = self.groups['a']
+        direct = self.kp.find_entries(group=g, recursive=False, title='vpn')
+        first_direct = self.kp.find_entries(
+            group=g, recursive=False, title='vpn', first=True)
+        self.assertIsInstance(first_direct, Entry)
+        self.assertEqual(first_direct.uuid, direct[0].uuid)
+
+        nested = self.kp.find_entries(group=g, recursive=True, title='vpn')
+        first_nested = self.kp.find_entries(
+            group=g, recursive=True, title='vpn', first=True)
+        self.assertIsInstance(first_nested, Entry)
+        self.assertEqual(first_nested.uuid, nested[0].uuid)
+
+        self.assertEqual(
+            self.kp.find_entries(group=self.groups['a_west'],
+                                 recursive=False, title='vpn',
+                                 first=True).uuid,
+            self.entries['a_west_vpn_prod'].uuid
+        )
+        # a scope without a match returns None rather than an empty list
+        self.assertIsNone(self.kp.find_entries(
+            group=self.groups['b_east'], recursive=False,
+            title='db', tags=['prod', 'eu'], first=True))
+        self.assertIsNone(self.kp.find_entries(
+            group=self.groups['a_west'], recursive=False, title='db',
+            first=True))
+        # first=True is not a shorter scope: a sibling department sees nothing
+        self.assertIsNone(self.kp.find_entries(
+            group=self.groups['b'], recursive=False,
+            title='vpn', tags=['staging'], first=True))
+
+    def test_move_entry_into_subgroup_moves_it_to_recursive_scope_only(self):
+        kp = self.kp
+        g = self.groups
+        entry = self.entries['a_vpn_prod']
+        destination = g['a_east']
+
+        kp.move_entry(entry, destination)
+
+        self.assertEqual(entry.group.uuid, destination.uuid)
+        self.assertEqual(entry.uuid, self.entries['a_vpn_prod'].uuid)
+
+        # department-a loses the record from its direct inventory, keeps it in
+        # the recursive one because it stays below the delegated group
+        self.assertEqual(
+            self._found(g['a'], False),
+            self._expected('a_vpn_staging', 'a_db_prod_eu', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_portal_staging')
+        )
+        self.assertEqual(self._found(g['a'], True),
+                         self._expected(*self.a_all))
+        self.assertEqual(
+            self._found(g['a'], False, title='vpn', tags=['prod']), set())
+        self.assertEqual(
+            self._found(g['a'], True, title='vpn', tags=['prod']),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod', 'a_west_vpn_prod')
+        )
+
+        # the receiving subgroup gains the record in both scopes
+        self.assertEqual(
+            self._found(destination, False),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod',
+                           'a_east_db_staging')
+        )
+        self.assertEqual(
+            self._found(destination, True),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod',
+                           'a_east_db_staging', 'nested_vpn_staging',
+                           'nested_db_prod_eu', 'deep_vpn_eu')
+        )
+        self.assertEqual(
+            self._found(destination, False, title='vpn', tags=['prod']),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod')
+        )
+
+        # the move does not affect other departments or the whole database
+        self.assertEqual(self._found(g['b'], True),
+                         self._expected(*self.b_all))
+        self.assertEqual(self._found(None, True), self._expected(*self.all))
+        self.assertEqual(self._found(g['root'], False), set())
+
+    def test_move_entry_to_other_department_leaves_delegated_scope(self):
+        kp = self.kp
+        g = self.groups
+        entry = self.entries['a_vpn_staging']
+
+        kp.move_entry(entry, g['b'])
+
+        self.assertEqual(
+            self._found(g['a'], False),
+            self._expected('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_portal_staging')
+        )
+        self.assertEqual(
+            self._found(g['a'], True),
+            self._expected('a_vpn_prod', 'a_db_prod_eu', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_portal_staging', 'a_east_vpn_prod',
+                           'a_east_db_staging', 'nested_vpn_staging',
+                           'nested_db_prod_eu', 'deep_vpn_eu',
+                           'a_west_vpn_prod')
+        )
+        # the exported record disappears from both delegated scopes
+        self.assertEqual(self._found(g['a'], False, title='vpn'),
+                         self._expected('a_vpn_prod'))
+        self.assertEqual(
+            self._found(g['a'], False, title='vpn', tags=['staging']), set())
+        self.assertEqual(
+            self._found(g['a'], True, title='vpn', tags=['staging']),
+            self._expected('nested_vpn_staging')
+        )
+
+        # the other department picks it up in direct and recursive scopes
+        self.assertEqual(
+            self._found(g['b'], False, title='vpn', tags=['staging']),
+            self._expected('a_vpn_staging')
+        )
+        self.assertEqual(
+            self._found(g['b'], True, title='vpn', tags=['staging']),
+            self._expected('a_vpn_staging', 'b_east_vpn_staging')
+        )
+        self.assertEqual(
+            self._found(g['b'], True),
+            self._expected(*self.b_all, 'a_vpn_staging')
+        )
+
+        # the database as a whole is unchanged
+        self.assertEqual(self._found(None, True), self._expected(*self.all))
+        self.assertEqual(self._found(g['root'], False), set())
+
+    def test_trash_entry_moves_record_to_recycle_bin_scope(self):
+        kp = self.kp
+        g = self.groups
+        entry = self.entries['a_db_prod_eu']
+        self.assertIsNone(kp.recyclebin_group)
+
+        kp.trash_entry(entry)
+        recyclebin = kp.recyclebin_group
+        self.assertIsNotNone(recyclebin)
+
+        # the delegated group no longer sees the trashed entry on any scope
+        self.assertEqual(
+            self._found(g['a'], False, title='db', tags=['prod', 'eu']), set())
+        self.assertEqual(
+            self._found(g['a'], True, title='db', tags=['prod', 'eu']),
+            self._expected('nested_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g['a'], False, title='db', tags=['prod']),
+            self._expected('a_db_prod', 'a_db_production')
+        )
+        self.assertEqual(
+            self._found(g['a'], True, title='db', tags=['prod']),
+            self._expected('a_db_prod', 'a_db_production',
+                           'nested_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(g['a'], False),
+            self._expected('a_vpn_prod', 'a_vpn_staging', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_portal_staging')
+        )
+        self.assertEqual(
+            self._found(g['a'], True),
+            self._expected('a_vpn_prod', 'a_vpn_staging', 'a_db_prod',
+                           'a_db_production', 'a_portal_prod',
+                           'a_portal_staging', 'a_east_vpn_prod',
+                           'a_east_db_staging', 'nested_vpn_staging',
+                           'nested_db_prod_eu', 'deep_vpn_eu',
+                           'a_west_vpn_prod')
+        )
+
+        # it is inventoried in the recycle bin instead
+        self.assertEqual(
+            self._found(recyclebin, False),
+            self._expected('a_db_prod_eu')
+        )
+        self.assertEqual(
+            self._found(recyclebin, True, title='db', tags=['prod', 'eu']),
+            self._expected('a_db_prod_eu')
+        )
+        self.assertEqual(self._found(recyclebin, False, uuid=entry.uuid),
+                         {entry.uuid})
+
+        # the record stays in the database and other scopes remain unchanged
+        self.assertEqual(self._found(None, True), self._expected(*self.all))
+        self.assertEqual(self._found(g['root'], True),
+                         self._expected(*self.all))
+        self.assertEqual(self._found(g['root'], False), set())
+        self.assertEqual(self._found(g['b'], True),
+                         self._expected(*self.b_all))
+        self.assertEqual(self._found(g['a'], True, uuid=entry.uuid), set())
+        self.assertEqual(self._found(None, True, uuid=entry.uuid),
+                         {entry.uuid})
+
+    def test_scope_results_survive_save_and_reload(self):
+        kp = self.kp
+        g = self.groups
+        kp.move_entry(self.entries['a_vpn_prod'], g['a_east'])
+        kp.move_entry(self.entries['a_vpn_staging'], g['b'])
+        kp.trash_entry(self.entries['a_db_prod_eu'])
+        kp.save(self.database_tmp)
+
+        reloaded = self.kp_tmp
+        reloaded.reload()
+        a = reloaded.find_groups(path=['department-a'], first=True)
+        a_east = reloaded.find_groups(
+            path=['department-a', 'team-east'], first=True)
+        b = reloaded.find_groups(path=['department-b'], first=True)
+        recyclebin = reloaded.recyclebin_group
+
+        self.assertEqual(
+            self._found_in(reloaded, a, False),
+            self._expected('a_db_prod', 'a_db_production', 'a_portal_prod',
+                           'a_portal_staging')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, a, True),
+            self._expected('a_vpn_prod', 'a_db_prod', 'a_db_production',
+                           'a_portal_prod', 'a_portal_staging',
+                           'a_east_vpn_prod', 'a_east_db_staging',
+                           'nested_vpn_staging', 'nested_db_prod_eu',
+                           'deep_vpn_eu', 'a_west_vpn_prod')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, a, True, title='vpn', tags=['staging']),
+            self._expected('nested_vpn_staging')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, a_east, False),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod',
+                           'a_east_db_staging')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, a_east, True),
+            self._expected('a_vpn_prod', 'a_east_vpn_prod',
+                           'a_east_db_staging', 'nested_vpn_staging',
+                           'nested_db_prod_eu', 'deep_vpn_eu')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, b, False, title='vpn', tags=['staging']),
+            self._expected('a_vpn_staging')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, b, True, title='vpn', tags=['staging']),
+            self._expected('a_vpn_staging', 'b_east_vpn_staging')
+        )
+        self.assertEqual(
+            self._found_in(reloaded, recyclebin, False),
+            self._expected('a_db_prod_eu')
+        )
+        self.assertEqual(self._found_in(reloaded, None, True),
+                         self._expected(*self.all))
+        self.assertEqual(self._found_in(reloaded, None, False), set())
+        self.assertEqual(
+            {grp.uuid for grp in reloaded.find_groups(name='team-east')},
+            {g['a_east'].uuid, g['b_east'].uuid}
+        )
+
+
 class EntryTests3(KDBX3Tests):
 
     def test_fields(self):
@@ -1101,6 +1764,9 @@ class GroupFindTests4(KDBX4Tests, GroupFindTests3):
     pass
 
 class RecycleBinTests4(KDBX4Tests, RecycleBinTests3):
+    pass
+
+class GroupScopedEntryFindTests4(KDBX4Tests, GroupScopedEntryFindTests3):
     pass
 
 class EntryTests4(KDBX4Tests, EntryTests3):
